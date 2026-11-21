@@ -9,7 +9,10 @@
 import type {
   TelegramBotInfo,
   TelegramButton,
+  TelegramActivity,
   TelegramChatInfo,
+  TelegramLocation,
+  TelegramLocationOptions,
   TelegramMessage,
   TelegramPoll,
   TelegramPollSettings,
@@ -38,6 +41,12 @@ export const MAX_POLL_OPTION_LENGTH = 100;
 export const MAX_POLL_EXPLANATION_LENGTH = 200;
 export const MIN_POLL_OPEN_SECONDS = 5;
 export const MAX_POLL_OPEN_SECONDS = 600;
+/** Telegram's limits on a place's name and address. */
+export const MAX_PLACE_NAME_LENGTH = 100;
+export const MAX_PLACE_ADDRESS_LENGTH = 200;
+export const ACTIVITIES: ReadonlySet<string> = new Set<TelegramActivity>([
+  "typing", "upload_photo", "upload_document", "record_voice", "find_location",
+]);
 export const MAX_BUTTON_ROWS = 10;
 export const MAX_BUTTONS_PER_ROW = 8;
 export const MAX_BUTTONS = 40;
@@ -182,7 +191,7 @@ export type WireMessage = {
   sender_chat?: WireChat;
   text?: string;
   caption?: string;
-  reply_to_message?: { message_id: number };
+  reply_to_message?: { message_id: number; from?: WireUser };
   reply_markup?: { inline_keyboard?: WireButton[][] };
   [attachment: string]: unknown;
 };
@@ -223,6 +232,15 @@ export type WirePoll = {
   correct_option_id?: number;
 };
 
+/** One person's answer to a poll that is not anonymous. */
+export type WirePollAnswer = {
+  poll_id: string;
+  /** Absent when the vote was cast as a chat. */
+  user?: WireUser;
+  /** Empty when the vote was taken back. */
+  option_ids: number[];
+};
+
 export type WireUpdate = {
   update_id: number;
   message?: WireMessage;
@@ -230,6 +248,7 @@ export type WireUpdate = {
   callback_query?: WireCallbackQuery;
   message_reaction?: WireMessageReaction;
   poll?: WirePoll;
+  poll_answer?: WirePollAnswer;
 };
 
 /**
@@ -239,11 +258,13 @@ export type WireUpdate = {
  * `message_reaction` is one Telegram never sends unless it is listed. Anonymous totals
  * (`message_reaction_count`, channels) are not asked for: they name nobody.
  *
- * `poll` reports the new state of a poll the bot sent, which is how its vote counts stay current.
- * `poll_answer` (who chose what, in a poll that is not anonymous) is not asked for.
+ * `poll` reports the new state of a poll the bot sent, which is how its vote counts stay current;
+ * `poll_answer` who chose what, in one that is not anonymous.
  */
-export const ALLOWED_UPDATES = ["message", "channel_post", "callback_query", "message_reaction", "poll"];
-export const WEBHOOK_VERSION = 4;
+export const ALLOWED_UPDATES = [
+  "message", "channel_post", "callback_query", "message_reaction", "poll", "poll_answer",
+];
+export const WEBHOOK_VERSION = 5;
 
 // ---------------------------------------------------------------------------
 // Calls
@@ -325,6 +346,28 @@ export async function sendMedia(
   if (options.caption) form.set("caption", options.caption);
   form.set(kind, new Blob([file.bytes as Uint8Array<ArrayBuffer>], { type: file.mediaType }), file.filename);
   return callApiForm<WireMessage>(token, kind === "photo" ? "sendPhoto" : "sendDocument", form, fetchFn);
+}
+
+/** A location as it is sent: a bare point, or a named place. */
+export type LocationSpec = { latitude: number; longitude: number; options: TelegramLocationOptions };
+
+/** Sends a point on the map, or with a name and address a place (Telegram's "venue"). */
+export async function sendLocation(
+    token: string, chatId: string, location: LocationSpec, fetchFn?: FetchLike): Promise<WireMessage> {
+  const { latitude, longitude, options } = location;
+  const fields = {
+    ...sendFields(chatId, options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+    latitude, longitude,
+  };
+  return options.name !== undefined && options.address !== undefined
+    ? callApi<WireMessage>(token, "sendVenue", { ...fields, title: options.name, address: options.address }, fetchFn)
+    : callApi<WireMessage>(token, "sendLocation", fields, fetchFn);
+}
+
+/** Shows the chat what the bot is doing, for a few seconds. */
+export async function sendChatAction(
+    token: string, chatId: string, activity: TelegramActivity, fetchFn?: FetchLike): Promise<void> {
+  await callApi<boolean>(token, "sendChatAction", { chat_id: chatId, action: activity }, fetchFn);
 }
 
 /** A poll as it is sent: what was asked for, without keys left undefined. */
@@ -505,6 +548,48 @@ export function validatePoll(question: string, options: string[], settings: Tele
       ...(replyTo !== undefined ? { replyTo } : {}),
     },
   };
+}
+
+/**
+ * Checks a location and returns it as it will be sent. Throws an error the agent can act on for
+ * one Telegram would refuse.
+ */
+export function validateLocation(
+    latitude: number, longitude: number, options: TelegramLocationOptions = {}): LocationSpec {
+  if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw bad("latitude must be a number of degrees from -90 to 90.");
+  }
+  if (typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw bad("longitude must be a number of degrees from -180 to 180.");
+  }
+  const name = options.name?.trim();
+  const address = options.address?.trim();
+  if ((name ? 1 : 0) !== (address ? 1 : 0)) {
+    throw bad("A place needs both a name and an address; leave both out to send a bare location.");
+  }
+  if (name && name.length > MAX_PLACE_NAME_LENGTH) {
+    throw bad(`A place's name can be at most ${MAX_PLACE_NAME_LENGTH} characters.`);
+  }
+  if (address && address.length > MAX_PLACE_ADDRESS_LENGTH) {
+    throw bad(`A place's address can be at most ${MAX_PLACE_ADDRESS_LENGTH} characters.`);
+  }
+  validateOptions(options.replyTo !== undefined ? { replyTo: options.replyTo } : {});
+  return {
+    latitude, longitude,
+    options: {
+      ...(name && address ? { name, address } : {}),
+      ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+    },
+  };
+}
+
+/** The activity to show, "typing" unless another was asked for. Throws for one Telegram has no word for. */
+export function validateActivity(activity: TelegramActivity | undefined): TelegramActivity {
+  if (activity === undefined) return "typing";
+  if (!ACTIVITIES.has(activity)) {
+    throw bad(`activity must be one of: ${[...ACTIVITIES].join(", ")}.`);
+  }
+  return activity;
 }
 
 /** A caption is optional, unlike a message's text. */
@@ -708,6 +793,45 @@ export function toPoll(wire: unknown): TelegramPoll | undefined {
   };
 }
 
+/** The point on the map a message carries: a bare location, or a place with its name and address. */
+export function toLocation(message: WireMessage): TelegramLocation | undefined {
+  const venue = message.venue as { location?: unknown; title?: unknown; address?: unknown } | undefined;
+  const point = (venue?.location ?? message.location) as { latitude?: unknown; longitude?: unknown } | undefined;
+  if (typeof point?.latitude !== "number" || typeof point.longitude !== "number") return undefined;
+  return {
+    latitude: point.latitude,
+    longitude: point.longitude,
+    ...(typeof venue?.title === "string" ? { name: venue.title } : {}),
+    ...(typeof venue?.address === "string" ? { address: venue.address } : {}),
+  };
+}
+
+/** One person's answer to a poll an update carries, if it is a well-formed one. */
+export function updatePollAnswer(update: WireUpdate)
+    : { updateId: number; pollId: string; optionIds: number[]; from?: WireUser } | undefined {
+  const answer = update.poll_answer;
+  if (!answer || typeof answer.poll_id !== "string" || !Array.isArray(answer.option_ids) ||
+      !answer.option_ids.every(id => Number.isInteger(id) && id >= 0) || typeof update.update_id !== "number") {
+    return undefined;
+  }
+  return {
+    updateId: update.update_id, pollId: answer.poll_id, optionIds: answer.option_ids,
+    ...(typeof answer.user?.id === "number" ? { from: answer.user } : {}),
+  };
+}
+
+/**
+ * Whether a message is meant for the bot: any message in a private chat, and in a group one that
+ * @mentions the bot or replies to one of its messages.
+ */
+export function isAddressedToBot(message: WireMessage, bot: { id: string; username: string }): boolean {
+  if (message.chat.type === "private") return true;
+  if (message.reply_to_message?.from !== undefined && String(message.reply_to_message.from.id) === bot.id) return true;
+  const text = message.text ?? message.caption;
+  return typeof text === "string" &&
+    new RegExp(`(^|[^A-Za-z0-9_])@${bot.username}(?![A-Za-z0-9_])`, "i").test(text);
+}
+
 /** Telegram's id for the poll a message carries, which is what a later `poll` update names. */
 export function messagePollId(message: WireMessage): string | undefined {
   const poll = message.poll as { id?: unknown } | undefined;
@@ -741,6 +865,7 @@ export function toMessage(message: WireMessage, botId: string): TelegramMessage 
   const file = messageFile(message);
   const buttons = toButtons(message);
   const poll = toPoll(message.poll);
+  const location = toLocation(message);
   return {
     id: String(message.message_id),
     chatId: String(message.chat.id),
@@ -758,6 +883,7 @@ export function toMessage(message: WireMessage, botId: string): TelegramMessage 
     } : {}),
     ...(buttons.length > 0 ? { buttons } : {}),
     ...(poll ? { poll } : {}),
+    ...(location ? { location } : {}),
     ...(message.reply_to_message ? { replyTo: String(message.reply_to_message.message_id) } : {}),
   };
 }

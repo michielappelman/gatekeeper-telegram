@@ -26,8 +26,11 @@ import {
   editMessage,
   getMe,
   getWebhookUrl,
+  isAddressedToBot,
   messageFile,
   messagePollId,
+  sendChatAction,
+  sendLocation,
   sendMedia,
   sendMessage,
   sendPoll,
@@ -41,9 +44,11 @@ import {
   toUser,
   updateMessage,
   updatePoll,
+  updatePollAnswer,
   updatePress,
   updateReaction,
   WEBHOOK_VERSION,
+  type LocationSpec,
   type PollSpec,
   type SendOptions,
   type UploadFile,
@@ -51,6 +56,7 @@ import {
   type WireUpdate,
 } from "./telegram-api";
 import type {
+  TelegramActivity,
   TelegramBotInfo,
   TelegramButton,
   TelegramButtonPress,
@@ -60,6 +66,7 @@ import type {
   TelegramMessage,
   TelegramMessageHook,
   TelegramPoll,
+  TelegramPollAnswer,
 } from "./types";
 
 const logger = createLogger<{ vendorId: string; code: string }>({
@@ -81,6 +88,10 @@ export type HookRegistration = {
   ignoresPresses?: true;
   /** The same for `receiveReaction()`: such a hook is no longer handed reactions. */
   ignoresReactions?: true;
+  /** The same for `receivePollAnswer()`. */
+  ignoresPollAnswers?: true;
+  /** Hand over a message only when it is meant for the bot (see `isAddressedToBot`). */
+  addressedOnly?: true;
 };
 
 /**
@@ -95,11 +106,15 @@ export type WebhookReply =
 /** A link code, and the deep link that sends it to the bot. */
 export type LinkCode = { url: string; code: string; botUsername: string; expiresAt: number };
 
-/** What a hook is handed: a message, a button press (`press`) or a reaction change (`reaction`). */
+/**
+ * What a hook is handed: a message, a button press (`press`), a reaction change (`reaction`) or
+ * someone's answer to a poll (`pollAnswer`).
+ */
 type Delivery =
-  | { message: TelegramMessage; chatTitle: string; press?: never; reaction?: never }
-  | { press: TelegramButtonPress; chatTitle: string; reaction?: never }
-  | { reaction: TelegramReactionChange; chatTitle: string; press?: never };
+  | { message: TelegramMessage; chatTitle: string; press?: never; reaction?: never; pollAnswer?: never }
+  | { press: TelegramButtonPress; chatTitle: string; reaction?: never; pollAnswer?: never }
+  | { reaction: TelegramReactionChange; chatTitle: string; press?: never; pollAnswer?: never }
+  | { pollAnswer: TelegramPollAnswer; chatTitle: string; press?: never; reaction?: never };
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
@@ -377,6 +392,11 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
       this.#receivePoll(poll.id, poll.poll);
       return { accepted: true };
     }
+    const answer = updatePollAnswer(update);
+    if (setup && answer) {
+      await this.#receivePollAnswer(answer, now);
+      return { accepted: true };
+    }
     const wire = updateMessage(update);
     if (!setup || !wire) return { accepted: true };
 
@@ -398,18 +418,25 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     const chat = this.#upsertChat(wire, owner, now);
     const message = toMessage(wire, setup.bot.id);
     this.#storeMessage(message, messageFile(wire)?.fileId);
-    await this.#enqueue(owner, chatId, `${chatId}.${message.id}`, { message, chatTitle: chat.title }, now);
+    await this.#enqueue(owner, chatId, `${chatId}.${message.id}`, { message, chatTitle: chat.title }, now,
+      isAddressedToBot(wire, setup.bot));
     return { accepted: true };
   }
 
-  /** Queues a delivery for every hook of `owner` that watches `chatId`. */
-  async #enqueue(owner: string, chatId: string, id: string, delivery: Delivery, now: number): Promise<void> {
+  /**
+   * Queues a delivery for every hook of `owner` that watches `chatId`. `addressed` says whether a
+   * message is meant for the bot, for hooks that asked for those alone.
+   */
+  async #enqueue(
+      owner: string, chatId: string, id: string, delivery: Delivery, now: number, addressed = true): Promise<void> {
     // Listed up front: queueing lists storage too, which would invalidate a live iterator.
     const registrations = [...this.ctx.storage.kv.list<HookRegistration>({ prefix: "reg:" })];
     for (const [key, registration] of registrations) {
       if (registration.accountId !== owner) continue;
       if (registration.chatId !== undefined && registration.chatId !== chatId) continue;
       if (delivery.reaction && registration.ignoresReactions) continue;
+      if (delivery.pollAnswer && registration.ignoresPollAnswers) continue;
+      if ("message" in delivery && registration.addressedOnly && !addressed) continue;
       this.#queue.enqueue(key.slice("reg:".length), id, delivery, now);
     }
     await this.#wakeBy(now);
@@ -482,6 +509,33 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
       return;
     }
     this.#updatePoll(stored.message, poll);
+  }
+
+  /**
+   * Someone's answer to a poll the bot sent to a linked chat: handed to the hooks of the chat's
+   * owner. Telegram names only the poll, so the chat and message come from where the poll was
+   * sent; an answer to a poll that is not remembered goes nowhere.
+   */
+  async #receivePollAnswer(answer: NonNullable<ReturnType<typeof updatePollAnswer>>, now: number): Promise<void> {
+    const sent = this.ctx.storage.sql.exec<{ chat_id: string; message_id: number }>(
+      "SELECT chat_id, message_id FROM polls WHERE poll_id = ?", answer.pollId).toArray()[0];
+    if (!sent) return;
+    const chatId = sent.chat_id;
+    const row = this.ctx.storage.sql.exec<ChatRow>("SELECT * FROM chats WHERE id = ?", chatId).toArray()[0];
+    if (!row?.owner) return;
+    const messageId = String(sent.message_id);
+    const options = this.#stored(chatId, messageId)?.message.poll?.options ?? [];
+    // Telegram redelivers an update it got no answer to, under the same update id; a vote changed
+    // back to what it was is a new update, and is delivered again.
+    await this.#enqueue(row.owner, chatId, `${chatId}.answer.${answer.updateId}`, {
+      pollAnswer: {
+        chatId, messageId, optionIds: answer.optionIds,
+        options: answer.optionIds.flatMap(id => options[id] ? [options[id].text] : []),
+        ...(answer.from ? { from: toUser(answer.from) } : {}),
+        answeredAt: new Date(now).toISOString(),
+      },
+      chatTitle: row.title,
+    }, now);
   }
 
   /** Replaces a kept message's poll, keeping what only the bot knows of it. */
@@ -639,6 +693,19 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     return poll.settings.correctOption !== undefined && message.poll
       ? this.#updatePoll(message, { ...message.poll, correctOption: poll.settings.correctOption })
       : message;
+  }
+
+  /** Sends a location or a place as the bot to one of the account's chats. */
+  async sendLocation(accountId: string, chatId: string, location: LocationSpec): Promise<TelegramMessage> {
+    this.#requireOwned(accountId, chatId);
+    await this.ensureSetup();
+    return this.#keep(await sendLocation(this.#token(), chatId, location));
+  }
+
+  /** Shows one of the account's chats that the bot is busy, for a few seconds. */
+  async showActivity(accountId: string, chatId: string, activity: TelegramActivity): Promise<void> {
+    this.#requireOwned(accountId, chatId);
+    await sendChatAction(this.#token(), chatId, activity);
   }
 
   /** Closes one of the bot's own polls, and keeps its final counts. */
@@ -824,6 +891,33 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
           const registration = this.ctx.storage.kv.get<HookRegistration>(registrationKey(hookKey));
           if (registration) {
             this.ctx.storage.kv.put<HookRegistration>(registrationKey(hookKey), { ...registration, ignoresReactions: true });
+          }
+        }
+        return;
+      }
+      if (delivery.pollAnswer) {
+        const { pollAnswer } = delivery;
+        await hook.approvalQueue.authorizeObservation({
+          title: "Received a Telegram poll answer",
+          description: `Delivered someone's answer to one of the bot's polls in ${delivery.chatTitle}.`,
+          fields: [
+            { label: "Chat", kind: "inline", value: delivery.chatTitle },
+            { label: "By", kind: "inline", value: pollAnswer.from?.name ?? "A chat" },
+            { label: "Chose", kind: "inline", value: pollAnswer.options.join(", ") || (pollAnswer.optionIds.length ? pollAnswer.optionIds.join(", ") : "Took their vote back") },
+          ],
+          subresources: [chatSubresource(pollAnswer.chatId)],
+        });
+        try {
+          const callback = hook.callback as unknown as {
+            receivePollAnswer(answer: TelegramPollAnswer): Promise<void>;
+          };
+          await callback.receivePollAnswer(pollAnswer);
+        } catch (error) {
+          // Most hooks have no such method: a hook ignoring votes, not a failed delivery to retry.
+          if (!isMissingMethod(error, "receivePollAnswer")) throw error;
+          const registration = this.ctx.storage.kv.get<HookRegistration>(registrationKey(hookKey));
+          if (registration) {
+            this.ctx.storage.kv.put<HookRegistration>(registrationKey(hookKey), { ...registration, ignoresPollAnswers: true });
           }
         }
         return;

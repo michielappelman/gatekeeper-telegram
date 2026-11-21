@@ -23,10 +23,12 @@ the moment they are linked, and nothing else.
 | Send text, with or without buttons | `sendMessage` | Yes, auto-approvable |
 | Send pictures and files | `sendPhoto`, `sendFile` | Yes, auto-approvable (its own rule) |
 | Send a poll or quiz, and close it | `sendPoll`, `closePoll` | Yes, auto-approvable (its own rule) |
+| Send a location or a place | `sendLocation` | Yes, auto-approvable (its own rule) |
+| Show the bot typing | `showActivity` | Yes, auto-approvable (its own rule; skipped when approved late) |
 | Edit the bot's own messages | `edit`, `setButtons` | Yes, auto-approvable |
 | React to any message | `react` | Yes, auto-approvable |
 | Delete the bot's own messages | `delete` | Yes, always by a person |
-| Receive messages, presses and reactions | `subscribe` | The user enables each hook |
+| Receive messages, presses, reactions and poll answers | `subscribe` | The user enables each hook |
 
 What a connection gets depends on what the user picks when adding it to a gadget:
 
@@ -41,8 +43,10 @@ What a connection gets depends on what the user picks when adding it to a gadget
    username ending in `bot`.
 2. Optional: send `/setprivacy` and turn
    [privacy mode](https://core.telegram.org/bots/features#privacy-mode) **off**, so the bot sees
-   every message in linked groups. With it on, the bot sees only commands, @mentions and replies
-   to it.
+   every message in linked groups. With it on, the bot sees only commands and replies to its own
+   messages there: a message that merely @mentions it is not delivered. Remove the bot from a
+   group and add it again after changing the setting, or make it a group administrator, which has
+   the same effect as turning privacy mode off.
 3. Store the token as the Worker's secret. The deploy refuses to run without it:
 
    ```sh
@@ -167,7 +171,7 @@ What the approver sees:
   shows its question and the votes so far.
 - **Edits, button changes, reactions, deletes:** the message they act on and what changes.
 
-Each connection offers five auto-approval rules per chat on its Auto-approval tab:
+Each connection offers seven auto-approval rules per chat on its Auto-approval tab:
 
 | Rule | Covers |
 |---|---|
@@ -176,6 +180,8 @@ Each connection offers five auto-approval rules per chat on its Auto-approval ta
 | Edit Telegram messages | `edit` and `setButtons` on the bot's own messages |
 | React to Telegram messages | The bot's emoji reaction, on anyone's message |
 | Send and close Telegram polls | `sendPoll`, and `closePoll` on the bot's own polls |
+| Send Telegram locations | `sendLocation`, bare points and named places |
+| Show the bot typing | `showActivity` |
 
 A one-chat binding has them for its chat. An all-chats binding has them for your own private chat
 with the bot and once per linked group, so enabling one lets agents act in that group alone.
@@ -241,12 +247,37 @@ await sent.closePoll();    // final; a closed poll cannot be opened again
   poll the bot sent, the hub keeps them current from Telegram's `poll` updates and from the final
   state `closePoll()` returns. A poll someone else posted shows as it was when its message arrived:
   Telegram reports later states only for a bot's own polls.
-- **Who voted for what** is not available, also for a poll that is not anonymous: the webhook does
-  not ask Telegram for `poll_answer`, and no hook is called when someone votes. A gadget reads the
-  message when it needs the result.
+- **Who voted for what** reaches a hook's `receivePollAnswer()`, for a poll sent with
+  `anonymous: false`: who answered, the options they have chosen now (none when they took their
+  vote back), and the message the poll is in. Telegram reports nothing per person for an anonymous
+  poll, so that one's totals are read from the message.
 - **While it waits for approval** a poll reads as a message with no votes, and a queued closing
   already shows the poll as closed.
 - A poll's question and options cannot be changed once it is sent, so `edit()` refuses a poll.
+
+## Locations and activity
+
+```js
+// A bare point, or with a name and address a place (Telegram's "venue").
+await env.TELEGRAM_CHAT.sendLocation(52.3676, 4.9041);
+await env.TELEGRAM_CHAT.sendLocation(52.3731, 4.8932, { name: "Bakery De Zon", address: "Dam 1, Amsterdam" });
+
+// A location someone shared.
+const { messages } = await env.TELEGRAM_CHAT.listMessages();
+const shared = messages.find((m) => m.location);   // { latitude, longitude, name?, address? }
+
+// "typing…" for about five seconds; call again during a long task.
+await env.TELEGRAM_CHAT.showActivity();
+```
+
+- `TelegramMessage.location` is present on any message that carries a location or a place,
+  whoever sent it. A live location shows where it was when the message arrived; its later moves
+  are not followed.
+- A location has no text, so `edit()` refuses one; delete it and send another.
+- `showActivity()` sends no content, but it does show in the chat, so it is an action like any
+  other. It only makes sense when it shows at once: enable its rule ("Show the bot typing") for
+  the chat. Without the rule each call waits for approval, and one approved more than 15 seconds
+  after it was asked for is skipped instead of sent.
 
 ## Hooks
 
@@ -259,8 +290,16 @@ retried.
 | `receiveMessage(message)` | Each message the bot receives in the watched chats | Required |
 | `receiveButtonPress(press)` | Each press of a `data` button | Optional |
 | `receiveReaction(reaction)` | Each reaction set, changed or removed | Optional |
+| `receivePollAnswer(answer)` | Each vote, changed vote or withdrawn vote in a non-anonymous poll the bot sent | Optional |
 
 A hook without one of the optional methods is found out on the first delivery and not asked again.
+
+**Only what is meant for the bot.** `subscribe(callback, { only: "addressed" })` delivers a group's
+message only when it @mentions the bot or replies to one of the bot's messages; everything in a
+private chat counts. Presses, reactions and poll answers are delivered either way, and the message
+is still kept and readable: only its delivery is filtered. Use it for a bot that sees the whole
+group (privacy mode off, or an administrator) but should only be woken when spoken to. The filter
+is fixed when the hook is bound; to change it, subscribe again and disable the old hook.
 
 Reactions have conditions Telegram sets:
 
@@ -382,8 +421,8 @@ The bypass exposes nothing by itself: a request without Telegram's secret header
 anything is read. The connect page (`<BASE_URL>/connect/...`) stays behind Access like the rest of
 Cloudflare OS.
 
-The webhook asks Telegram for `message`, `channel_post`, `callback_query`, `message_reaction` and
-`poll` updates. When that list changes (`ALLOWED_UPDATES` and `WEBHOOK_VERSION` in
+The webhook asks Telegram for `message`, `channel_post`, `callback_query`, `message_reaction`,
+`poll` and `poll_answer` updates. When that list changes (`ALLOWED_UPDATES` and `WEBHOOK_VERSION` in
 `src/telegram-api.ts`), the hub registers the webhook again the next time the bot is used, or at
 its daily check.
 
@@ -408,13 +447,14 @@ contributors and agents are in [AGENTS.md](AGENTS.md).
 - **No history.** Telegram keeps nothing a bot can read back, so a chat starts empty when it is
   linked. The gatekeeper keeps the newest 1,000 messages per chat.
 - **Groups and privacy mode.** With privacy mode on (BotFather's default), the bot sees only
-  commands, @mentions and replies to it in groups.
+  commands and replies to its own messages in groups, not plain @mentions.
 - **Reactions in groups need admin.** Telegram reports them only where the bot is an
   administrator.
 - **10 MB.** Sends and reads are capped at 10 MB, below Telegram's own limits, so a file fits in
   the binding's storage while it waits for approval.
 - **Not supported:** albums, voice and video messages as such (send them as files), editing a
-  message that is still waiting for approval, and seeing who voted for what in a poll.
+  message that is still waiting for approval, following a live location as it moves, and seeing
+  who voted for what in an anonymous poll.
 - **Deleting is time-limited.** Telegram lets a bot delete its own messages for 48 hours.
 - **One bot per deployment.** Everyone shares it; a second bot needs a second deployment of the
   Worker.

@@ -572,6 +572,64 @@ describe("pictures, files and changes", () => {
       hub.closePoll(ANN, "-100", String(message.message_id)))).rejects.toThrow("Only the bot's own");
   });
 
+  it("hand a poll answer to the owner's hooks with what was chosen, once per update", async () => {
+    const stub = await groupHub();
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.kv.put("reg:ann", { accountId: ANN });
+      state.storage.kv.put("reg:deaf", { accountId: ANN, ignoresPollAnswers: true });
+      state.storage.kv.put("reg:ben", { accountId: BEN });
+    });
+    await stub.sendPoll(ANN, "-100", {
+      question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: { anonymous: false },
+    });
+    const answer = (updateId: number, optionIds: number[], pollId = "poll-Pizza or pasta?") => ({
+      update_id: updateId,
+      poll_answer: { poll_id: pollId, user: { id: 77, is_bot: false, first_name: "User 77" }, option_ids: optionIds },
+    });
+    expect(await stub.receiveUpdate(SECRET, answer(7001, [1]))).toEqual({ accepted: true });
+    // Telegram's redelivery of the same update queues nothing more.
+    await stub.receiveUpdate(SECRET, answer(7001, [1]));
+    let queued = await queuedFor(stub);
+    expect(queued.map(entry => entry.hook)).toEqual(["ann"]);
+    const delivered = JSON.stringify(queued[0].value);
+    for (const part of ['"chatId":"-100"', '"messageId":"900"', '"optionIds":[1]', '"options":["Pasta"]', '"name":"User 77"']) {
+      expect(delivered).toContain(part);
+    }
+    // Taking the vote back is an answer too; one to a poll this bot never sent goes nowhere.
+    await stub.receiveUpdate(SECRET, answer(7002, []));
+    await stub.receiveUpdate(SECRET, answer(7003, [0], "someone-elses-poll"));
+    expect(await stub.receiveUpdate("wrong", answer(7004, [0]))).toEqual({ accepted: false });
+    queued = await queuedFor(stub);
+    expect(queued).toHaveLength(2);
+    expect(JSON.stringify(queued.map(entry => entry.value))).toContain('"optionIds":[]');
+  });
+
+  it("send a location and a place, and show the bot busy, only in the account's own chats", async () => {
+    const stub = await groupHub();
+    expect(await stub.sendLocation(ANN, "-100", { latitude: 52.3676, longitude: 4.9041, options: {} })).toMatchObject({
+      id: "900", fromBot: true, attachment: "location", location: { latitude: 52.3676, longitude: 4.9041 },
+    });
+    expect((await stub.sendLocation(ANN, "-100", {
+      latitude: 52.3676, longitude: 4.9041, options: { name: "Bakery De Zon", address: "Dam 1" },
+    })).location).toEqual({ latitude: 52.3676, longitude: 4.9041, name: "Bakery De Zon", address: "Dam 1" });
+    await stub.showActivity(ANN, "-100", "typing");
+
+    const failing = (call: (hub: TelegramBotHub) => Promise<unknown>) => runInDurableObject(stub, call);
+    await expect(failing(hub => hub.sendLocation(BEN, "-100", { latitude: 0, longitude: 0, options: {} })))
+      .rejects.toThrow("no longer linked");
+    await expect(failing(hub => hub.showActivity(BEN, "-100", "typing"))).rejects.toThrow("no longer linked");
+  });
+
+  it("keep a location someone shares", async () => {
+    const stub = await groupHub();
+    const shared = update("", 5, GROUP);
+    const { text: _none, ...message } = shared.message;
+    await stub.receiveUpdate(SECRET, { ...shared, message: { ...message, location: { latitude: 51.9, longitude: 4.47 } } });
+    expect(await stub.getMessage(ANN, "-100", String(message.message_id))).toMatchObject({
+      attachment: "location", location: { latitude: 51.9, longitude: 4.47 },
+    });
+  });
+
   it("edit a picture's caption rather than its text", async () => {
     const stub = await groupHub();
     await stub.sendMedia(ANN, "-100", "photo", FILE, { caption: "look" });
@@ -624,5 +682,46 @@ describe("the webhook registration", () => {
     expect((await stub.getBot()).username).toBe("family_bot");
     expect(await runInDurableObject(stub, async (_instance, state) =>
       state.storage.kv.get<{ webhookVersion?: number }>("setup")?.webhookVersion)).toBe(WEBHOOK_VERSION);
+  });
+});
+
+describe("hooks that want only what is meant for the bot", () => {
+  it("get a group's mentions and replies to the bot, everything in a private chat, and every press", async () => {
+    const stub = await setUpHub();
+    await link(stub, ANN, 5);
+    await linkGroup(stub, 5);
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.kv.put("reg:all", { accountId: ANN });
+      state.storage.kv.put("reg:addressed", { accountId: ANN, addressedOnly: true });
+    });
+    const hooksOf = async () => (await queuedFor(stub)).map(entry => entry.hook).toSorted();
+
+    await stub.receiveUpdate(SECRET, update("dinner at 7", 77, GROUP));
+    expect(await hooksOf()).toEqual(["all"]);
+
+    await stub.receiveUpdate(SECRET, update("@family_bot what's for dinner?", 77, GROUP));
+    expect(await hooksOf()).toEqual(["addressed", "all", "all"]);
+
+    const reply = update("yes please", 77, GROUP);
+    await stub.receiveUpdate(SECRET, {
+      ...reply,
+      message: { ...reply.message, reply_to_message: { message_id: 900, from: { id: 42, is_bot: true, first_name: "Family" } } },
+    });
+    expect((await hooksOf()).filter(hook => hook === "addressed")).toHaveLength(2);
+
+    const toSomeoneElse = update("me too", 77, GROUP);
+    await stub.receiveUpdate(SECRET, {
+      ...toSomeoneElse,
+      message: { ...toSomeoneElse.message, reply_to_message: { message_id: 3, from: { id: 5, is_bot: false, first_name: "User 5" } } },
+    });
+    expect((await hooksOf()).filter(hook => hook === "addressed")).toHaveLength(2);
+
+    await stub.receiveUpdate(SECRET, update("just between us", 5));
+    expect((await hooksOf()).filter(hook => hook === "addressed")).toHaveLength(3);
+
+    await stub.receiveUpdate(SECRET, press("add:1", 77, 900));
+    expect((await hooksOf()).filter(hook => hook === "addressed")).toHaveLength(4);
+    // The message is kept either way: only its delivery was filtered.
+    expect((await stub.listMessages(ANN, "-100", null, 10)).messages.map(m => m.text)).toContain("dinner at 7");
   });
 });

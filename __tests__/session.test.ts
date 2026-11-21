@@ -417,3 +417,65 @@ describe("polls", () => {
     expect(queue).not.toHaveBeenCalled();
   });
 });
+
+describe("locations, activity and subscriptions", () => {
+  it("queue a location, and show it while it waits", async () => {
+    const { session, queue } = chatWith();
+    const handle = await session.sendLocation(52.3676, 4.9041, { name: "Bakery De Zon", address: "Dam 1" });
+    expect(queue.mock.calls[0][0]).toEqual({
+      type: "location", chatId: "5",
+      location: { latitude: 52.3676, longitude: 4.9041, options: { name: "Bakery De Zon", address: "Dam 1" } },
+    });
+    expect(await handle.get()).toMatchObject({
+      id: "pending-1", attachment: "location", location: { latitude: 52.3676, longitude: 4.9041, name: "Bakery De Zon" },
+    });
+    await expect(session.sendLocation(91, 0)).rejects.toThrow("latitude");
+    await expect(session.sendLocation(0, 0, { name: "Bakery" })).rejects.toThrow("both a name and an address");
+    expect(queue).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuse to edit a location", async () => {
+    const pin: TelegramMessage = {
+      id: "12", chatId: "5", sentAt: "2030-01-01T00:00:00.000Z", fromBot: true, attachment: "location",
+      location: { latitude: 1, longitude: 2 },
+    };
+    const { session, queue } = chatWith({ kept: [pin] });
+    await expect(session.getMessage("12").edit("moved")).rejects.toThrow("no text to change");
+    expect(queue).not.toHaveBeenCalled();
+  });
+
+  it("queue activity, typing unless told otherwise, and add no message to the chat", async () => {
+    const { session, queue } = chatWith();
+    await session.showActivity();
+    await session.showActivity("upload_photo");
+    expect(queue.mock.calls.map(call => call[0])).toEqual([
+      { type: "activity", chatId: "5", activity: "typing" },
+      { type: "activity", chatId: "5", activity: "upload_photo" },
+    ]);
+    expect((await session.listMessages()).messages.map(m => m.id)).not.toContain("pending-1");
+    // RPC validation turns an unknown activity away before the session sees it.
+    expect(() => session.showActivity("dancing" as never)).toThrow();
+    expect(queue).toHaveBeenCalledTimes(2);
+    const unlinked = chatWith({ linked: false });
+    await expect(unlinked.session.showActivity()).rejects.toThrow("isn't linked");
+  });
+
+  it("bind a hook for addressed messages only when asked, and refuse any other filter", async () => {
+    const { queue } = fakeQueue();
+    const fake = fakeBinding({ chatId: "5" });
+    const controllers: unknown[][] = [];
+    (fake.binding as { hookController: (...args: unknown[]) => object }).hookController = (...args) => {
+      controllers.push(args);
+      return {};
+    };
+    const session = new TelegramChatSessionImpl(queue as never, fake.binding, "5");
+    const callback = new RpcStub(new (class extends RpcTarget { async receiveMessage() {} })());
+    await session.subscribe(callback as never);
+    await session.subscribe(callback as never, { only: "addressed" });
+    expect(controllers).toEqual([["5", false], ["5", true]]);
+    expect(queue.bindHook.mock.calls[0][2].title).toBe("Receive Telegram messages in Ann");
+    expect(queue.bindHook.mock.calls[1][2].title).toBe("Receive Telegram messages meant for the bot in Ann");
+    expect(() => session.subscribe(callback as never, { only: "everything" as never })).toThrow();
+    expect(queue.bindHook).toHaveBeenCalledTimes(2);
+  });
+});

@@ -6,8 +6,8 @@ import type { RpcStub, RpcTarget } from "cloudflare:workers";
  * Each person connects their own Telegram in Cloudflare OS (Connectors, Telegram); their private
  * chat with the bot is then linked, and so is any group they add the bot to. The bot only sees
  * messages sent after a chat was linked: Telegram keeps no history a bot can read back. In groups
- * it sees only messages that mention it, reply to it or start with a command, unless its privacy
- * mode is off.
+ * it sees only replies to its own messages and commands, not messages that merely @mention it,
+ * unless its privacy mode is off or it is an administrator of the group: then it sees everything.
  */
 export interface TelegramBot extends RpcTarget {
   /** The bot's own identity. */
@@ -29,7 +29,7 @@ export interface TelegramBot extends RpcTarget {
    * `callback` must be a persistent stub, created with `ctx.restore()`: it keeps receiving
    * messages after this session ends.
    */
-  subscribe(callback: RpcStub<TelegramMessageHook>): Promise<void>;
+  subscribe(callback: RpcStub<TelegramMessageHook>, options?: TelegramSubscribeOptions): Promise<void>;
 }
 
 /** One of the user's linked chats: their private chat with the bot, or a group. */
@@ -83,6 +83,24 @@ export interface TelegramChat extends RpcTarget {
   sendPoll(question: string, options: string[], settings?: TelegramPollSettings): Promise<TelegramMessageHandle>;
 
   /**
+   * Sends a point on the map to the chat as the bot, and returns the message it becomes. With
+   * `options.name` it is sent as a place: a pin with that name and address.
+   *
+   * @param latitude In degrees, from -90 to 90.
+   * @param longitude In degrees, from -180 to 180.
+   */
+  sendLocation(latitude: number, longitude: number, options?: TelegramLocationOptions): Promise<TelegramMessageHandle>;
+
+  /**
+   * Shows the chat that the bot is busy ("typing…") for about five seconds, or until the bot's
+   * next message arrives. Call it again while a long task runs. It is a courtesy and may show
+   * late or not at all: never rely on it having been seen.
+   *
+   * @param activity What the bot is doing. Default "typing".
+   */
+  showActivity(activity?: TelegramActivity): Promise<void>;
+
+  /**
    * A message in this chat, by the `id` a listing, a received message, a button press or
    * `TelegramMessageHandle.get()` gave. Its methods throw if the chat no longer keeps the message.
    */
@@ -95,7 +113,7 @@ export interface TelegramChat extends RpcTarget {
    * `callback` must be a persistent stub, created with `ctx.restore()`: it keeps receiving
    * messages after this session ends.
    */
-  subscribe(callback: RpcStub<TelegramMessageHook>): Promise<void>;
+  subscribe(callback: RpcStub<TelegramMessageHook>, options?: TelegramSubscribeOptions): Promise<void>;
 }
 
 /** One message in a chat: read it, and for the bot's own messages change or delete it. */
@@ -187,6 +205,64 @@ export interface TelegramMessageHook {
    * once. In a group anyone can react, so check `reaction.from` before treating 👍 as an answer.
    */
   receiveReaction?(reaction: TelegramReactionChange): Promise<void>;
+
+  /**
+   * Called each time someone votes in a poll the bot sent, changes their vote or takes it back.
+   * Optional: leave it out to ignore votes. Telegram only reports who chose what for a poll sent
+   * with `anonymous: false`; an anonymous poll never calls this, and its totals are read from
+   * `TelegramMessage.poll`. An answer may be delivered more than once.
+   */
+  receivePollAnswer?(answer: TelegramPollAnswer): Promise<void>;
+}
+
+/** One person's answer to a poll the bot sent. */
+export interface TelegramPollAnswer {
+  /** The chat the poll is in. */
+  chatId: string;
+  /** The `id` of the message that carries the poll. */
+  messageId: string;
+  /** The positions in the poll's options (0 for the first) this person has chosen now. Empty when they took their vote back. */
+  optionIds: number[];
+  /** The text of each chosen option, in the same order, as far as the poll is still remembered. */
+  options: string[];
+  /** Who answered. Absent when they voted as a chat rather than as themselves. */
+  from?: TelegramSender;
+  /** When, as an ISO 8601 timestamp. */
+  answeredAt: string;
+}
+
+/** Which messages a subscription delivers. */
+export interface TelegramSubscribeOptions {
+  /**
+   * "addressed" delivers a group's message only when it is meant for the bot: it @mentions the
+   * bot, or it replies to one of the bot's messages. Everything in a private chat counts as
+   * addressed. Button presses, reactions and poll answers are delivered either way. Leave it out
+   * to receive every message the bot sees.
+   */
+  only?: "addressed";
+}
+
+/** What `TelegramChat.showActivity()` can show the bot doing. */
+export type TelegramActivity = "typing" | "upload_photo" | "upload_document" | "record_voice" | "find_location";
+
+/** How a location is sent. */
+export interface TelegramLocationOptions {
+  /** The place's name, e.g. "Bakery De Zon", at most 100 characters. Needs `address` too. */
+  name?: string;
+  /** The place's address, at most 200 characters. Needs `name` too. */
+  address?: string;
+  /** The `id` of a message in this chat to reply to. */
+  replyTo?: string;
+}
+
+/** A point on the map a message carries, with the place's name and address when it is one. */
+export interface TelegramLocation {
+  /** In degrees. */
+  latitude: number;
+  /** In degrees. */
+  longitude: number;
+  name?: string;
+  address?: string;
 }
 
 /** How a message is sent. */
@@ -377,6 +453,8 @@ export interface TelegramMessage {
   buttons?: TelegramButton[][];
   /** Present when the attachment is a poll. */
   poll?: TelegramPoll;
+  /** Present when the attachment is a location or a place ("venue"). */
+  location?: TelegramLocation;
   /** The `id` of the message this one replies to. */
   replyTo?: string;
 }

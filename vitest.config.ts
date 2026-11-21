@@ -62,6 +62,12 @@ async function fakeTelegram(request: Request): Promise<Response> {
         // As Telegram does: the right answer of an open quiz is not part of what it returns.
       },
     });
+    case "sendLocation": return message({ location: { latitude: fields.latitude, longitude: fields.longitude } });
+    case "sendVenue": return message({
+      location: { latitude: fields.latitude, longitude: fields.longitude },
+      venue: { location: { latitude: fields.latitude, longitude: fields.longitude }, title: fields.title, address: fields.address },
+    });
+    case "sendChatAction": return ok(true);
     case "stopPoll": return ok({
       id: "poll-final", question: "Pizza or pasta?",
       options: [{ text: "Pizza", voter_count: 3 }, { text: "Pasta", voter_count: 1 }],

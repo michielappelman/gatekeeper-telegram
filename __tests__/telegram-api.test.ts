@@ -10,6 +10,8 @@ import {
   isBotTokenShaped,
   messageFile,
   sendMedia,
+  sendChatAction,
+  sendLocation,
   sendMessage,
   sendPoll,
   setReaction,
@@ -21,8 +23,13 @@ import {
   toPoll,
   updateMessage,
   updatePoll,
+  updatePollAnswer,
   updatePress,
   updateReaction,
+  isAddressedToBot,
+  toLocation,
+  validateActivity,
+  validateLocation,
   validatePoll,
   validateSend,
   type WireMessage,
@@ -125,7 +132,7 @@ describe("calls", () => {
     expect(captured[0].body).toEqual({
       url: "https://os.example.com/gatekeeper/telegram/webhook/x",
       secret_token: "s3cret",
-      allowed_updates: ["message", "channel_post", "callback_query", "message_reaction", "poll"],
+      allowed_updates: ["message", "channel_post", "callback_query", "message_reaction", "poll", "poll_answer"],
     });
   });
 
@@ -457,5 +464,111 @@ describe("polls", () => {
     expect(updatePoll({ update_id: 1, poll })).toEqual({ id: "p", poll: message.poll });
     expect(updatePoll({ update_id: 1 })).toBeUndefined();
     expect(updatePoll({ update_id: 1, poll: { ...poll, id: 7 } as never })).toBeUndefined();
+  });
+});
+
+describe("locations", () => {
+  const MESSAGE = { message_id: 1, date: 0, chat: { id: 5, type: "private" } };
+
+  it("sendLocation sends a bare point, and a place when it has a name and address", async () => {
+    const captured: Captured[] = [];
+    const fetchFn = fakeFetch(200, { ok: true, result: MESSAGE }, captured);
+    await sendLocation(TOKEN, "-100", validateLocation(52.3676, 4.9041, { replyTo: "9" }), fetchFn);
+    await sendLocation(TOKEN, "-100", validateLocation(52.3676, 4.9041, { name: " Bakery De Zon ", address: "Dam 1" }), fetchFn);
+    expect(captured[0].url).toContain("/sendLocation");
+    expect(captured[0].body).toEqual({
+      chat_id: "-100", latitude: 52.3676, longitude: 4.9041,
+      reply_parameters: { message_id: 9, allow_sending_without_reply: true },
+    });
+    expect(captured[1].url).toContain("/sendVenue");
+    expect(captured[1].body).toEqual({
+      chat_id: "-100", latitude: 52.3676, longitude: 4.9041, title: "Bakery De Zon", address: "Dam 1",
+    });
+  });
+
+  it.each([
+    ["a latitude past the pole", 91, 0, {}],
+    ["a longitude past the date line", 0, -181, {}],
+    ["a latitude that is not a number", Number.NaN, 0, {}],
+    ["a name without an address", 0, 0, { name: "Bakery" }],
+    ["an address without a name", 0, 0, { address: "Dam 1" }],
+    ["a name over 100 characters", 0, 0, { name: "n".repeat(101), address: "Dam 1" }],
+    ["an address over 200 characters", 0, 0, { name: "Bakery", address: "a".repeat(201) }],
+    ["a reply to something that is not a message", 0, 0, { replyTo: "x" }],
+  ])("validateLocation refuses %s", (_name, latitude, longitude, options) => {
+    expect(() => validateLocation(latitude, longitude, options)).toThrow(TelegramError);
+  });
+
+  it("validateLocation accepts the edges of the map", () => {
+    expect(validateLocation(-90, 180)).toEqual({ latitude: -90, longitude: 180, options: {} });
+    expect(validateLocation(0, 0).options).toEqual({});
+  });
+
+  it("a message carries its location, and a place its name and address", () => {
+    const point = { latitude: 52.3676, longitude: 4.9041 };
+    expect(toMessage({ ...MESSAGE, location: point } as WireMessage, "42"))
+      .toMatchObject({ attachment: "location", location: point });
+    expect(toLocation({ ...MESSAGE, location: point, venue: { location: point, title: "Bakery", address: "Dam 1" } } as WireMessage))
+      .toEqual({ ...point, name: "Bakery", address: "Dam 1" });
+    expect(toMessage(MESSAGE as WireMessage, "42").location).toBeUndefined();
+    expect(toLocation({ ...MESSAGE, location: { latitude: "52" } } as WireMessage)).toBeUndefined();
+  });
+});
+
+describe("activity", () => {
+  it("sendChatAction names the chat and what the bot is doing", async () => {
+    const captured: Captured[] = [];
+    await sendChatAction(TOKEN, "-100", "typing", fakeFetch(200, { ok: true, result: true }, captured));
+    expect(captured[0].url).toContain("/sendChatAction");
+    expect(captured[0].body).toEqual({ chat_id: "-100", action: "typing" });
+  });
+
+  it("validateActivity defaults to typing and refuses what Telegram has no word for", () => {
+    expect(validateActivity(undefined)).toBe("typing");
+    expect(validateActivity("upload_photo")).toBe("upload_photo");
+    expect(() => validateActivity("dancing" as never)).toThrow(TelegramError);
+  });
+});
+
+describe("poll answers", () => {
+  it("are read from an update, with who answered when Telegram says", () => {
+    const user = { id: 7, is_bot: false, first_name: "Ann" };
+    expect(updatePollAnswer({ update_id: 9, poll_answer: { poll_id: "p", user, option_ids: [1, 2] } }))
+      .toEqual({ updateId: 9, pollId: "p", optionIds: [1, 2], from: user });
+    // A vote taken back, cast as a chat.
+    expect(updatePollAnswer({ update_id: 9, poll_answer: { poll_id: "p", option_ids: [] } }))
+      .toEqual({ updateId: 9, pollId: "p", optionIds: [] });
+    expect(updatePollAnswer({ update_id: 9 })).toBeUndefined();
+    expect(updatePollAnswer({ update_id: 9, poll_answer: { poll_id: "p", option_ids: [-1] } })).toBeUndefined();
+    expect(updatePollAnswer({ update_id: 9, poll_answer: { poll_id: 5, option_ids: [0] } as never })).toBeUndefined();
+  });
+});
+
+describe("messages meant for the bot", () => {
+  const BOT = { id: "42", username: "family_bot" };
+  const group = (extra: object) =>
+    ({ message_id: 1, date: 0, chat: { id: -100, type: "group", title: "Family" }, ...extra }) as WireMessage;
+
+  it("are everything in a private chat", () => {
+    expect(isAddressedToBot({ message_id: 1, date: 0, chat: { id: 5, type: "private" }, text: "hi" }, BOT)).toBe(true);
+  });
+
+  it("are a group's mentions of the bot, in text or a caption, whatever the case", () => {
+    expect(isAddressedToBot(group({ text: "hey @family_bot what's for dinner" }), BOT)).toBe(true);
+    expect(isAddressedToBot(group({ text: "@Family_Bot" }), BOT)).toBe(true);
+    expect(isAddressedToBot(group({ caption: "look, @family_bot!" }), BOT)).toBe(true);
+  });
+
+  it("are a group's replies to the bot's messages, and no one else's", () => {
+    expect(isAddressedToBot(group({ text: "yes", reply_to_message: { message_id: 9, from: { id: 42, is_bot: true, first_name: "Bot" } } }), BOT)).toBe(true);
+    expect(isAddressedToBot(group({ text: "yes", reply_to_message: { message_id: 9, from: { id: 7, is_bot: false, first_name: "Ann" } } }), BOT)).toBe(false);
+    expect(isAddressedToBot(group({ text: "yes", reply_to_message: { message_id: 9 } }), BOT)).toBe(false);
+  });
+
+  it("are not a group's other chatter, another bot's mention, or an address that only contains the name", () => {
+    expect(isAddressedToBot(group({ text: "dinner at 7" }), BOT)).toBe(false);
+    expect(isAddressedToBot(group({ text: "ask @family_bot_two" }), BOT)).toBe(false);
+    expect(isAddressedToBot(group({ text: "mail me@family_bot.example" }), BOT)).toBe(false);
+    expect(isAddressedToBot(group({}), BOT)).toBe(false);
   });
 });

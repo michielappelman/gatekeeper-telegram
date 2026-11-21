@@ -21,6 +21,7 @@ import type {
 import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { createLogger } from "@gadgets/observability/logger";
 import {
+  ACTIVITY_FRESH_MS,
   chatKind,
   deleteBlob,
   describeAction,
@@ -57,6 +58,8 @@ import {
   TelegramError,
   validateButtons,
   validateCaption,
+  validateActivity,
+  validateLocation,
   validateOptions,
   validatePoll,
   normalizeReaction,
@@ -74,8 +77,11 @@ import type {
   TelegramFileContent,
   TelegramMessage,
   TelegramMessageHandle,
+  TelegramActivity,
+  TelegramLocationOptions,
   TelegramMessagePage,
   TelegramPollSettings,
+  TelegramSubscribeOptions,
   TelegramSendOptions,
   TelegramUpload,
 } from "./types";
@@ -334,16 +340,19 @@ export class TelegramChatConfiguratorUI extends RpcTarget implements TelegramCha
 // ---------------------------------------------------------------------------
 // Hook controller -- a loopback the overseer enables and disables; the hub holds enabled hooks.
 
-type TelegramHookProps = { key: string; accountId: string; chatId?: string };
+type TelegramHookProps = { key: string; accountId: string; chatId?: string; addressedOnly?: true };
 
 @validateRpc()
 export class TelegramHookController extends WorkerEntrypoint<Env, TelegramHookProps>
     implements HookController<TelegramHookTarget> {
   async enable(initiator: Fetcher<HookInitiator<TelegramHookTarget>>,
                _target: HookTargetMetadata): Promise<void> {
-    const { key, accountId, chatId } = this.ctx.props;
-    await hub(this.ctx.exports).registerHook(
-      key, { accountId, ...(chatId !== undefined ? { chatId } : {}) }, initiator);
+    const { key, accountId, chatId, addressedOnly } = this.ctx.props;
+    await hub(this.ctx.exports).registerHook(key, {
+      accountId,
+      ...(chatId !== undefined ? { chatId } : {}),
+      ...(addressedOnly ? { addressedOnly: true } : {}),
+    }, initiator);
   }
 
   async disable(): Promise<void> {
@@ -384,7 +393,7 @@ export type Binding = {
   pending(chatId: string): { actionId: number; action: PendingAction }[];
   /** The id of the message a carried-out send became, while it is remembered. */
   sentMessageId(actionId: number): string | undefined;
-  hookController(chatId?: string): Fetcher<HookController<TelegramHookTarget>>;
+  hookController(chatId?: string, addressedOnly?: boolean): Fetcher<HookController<TelegramHookTarget>>;
 };
 
 @validateRpc()
@@ -490,12 +499,13 @@ export class TelegramGatekeeperImpl extends DurableObject<Env, TelegramGatekeepe
       sentMessageId(actionId) {
         return ctx.storage.kv.get<string>(sentKey(actionId));
       },
-      hookController(chatId) {
+      hookController(chatId, addressedOnly) {
         return ctx.exports.TelegramHookController({
           props: {
             key: crypto.randomUUID(),
             accountId: props.accountId,
             ...(chatId !== undefined ? { chatId } : {}),
+            ...(addressedOnly ? { addressedOnly: true } : {}),
           },
         });
       },
@@ -542,6 +552,17 @@ export class TelegramGatekeeperImpl extends DurableObject<Env, TelegramGatekeepe
         }
         case "closePoll":
           await hubStub.closePoll(accountId, chatId, action.messageId);
+          break;
+        case "location": {
+          const sent = await hubStub.sendLocation(accountId, chatId, action.location);
+          this.#rememberSent(actionId, sent.id);
+          break;
+        }
+        case "activity":
+          // Shown only while it is still about now: "typing…" long after the fact says nothing.
+          if (Date.now() - action.submittedAt <= ACTIVITY_FRESH_MS) {
+            await hubStub.showActivity(accountId, chatId, action.activity);
+          }
           break;
         case "react":
           await hubStub.react(accountId, chatId, action.messageId, action.emoji);
@@ -671,12 +692,13 @@ export class TelegramBotSessionImpl extends RpcTarget implements TelegramBot {
     return new TelegramChatSessionImpl(this.#approvalQueue.dup(), this.#binding, chatId);
   }
 
-  async subscribe(callback: RpcStub<TelegramHookTarget>): Promise<void> {
+  async subscribe(callback: RpcStub<TelegramHookTarget>, options?: TelegramSubscribeOptions): Promise<void> {
+    const addressedOnly = addressedOnlyOf(options);
     // @ts-expect-error Worker RPC's mapped types can't relate the controller's Fetcher to itself.
-    await this.#approvalQueue.bindHook(this.#binding.hookController(), callback, {
-      title: "Receive your Telegram messages",
-      description: "Deliver every message the bot receives in your linked Telegram chats, every " +
-        "press of a button under its messages there, and reactions to messages there.",
+    await this.#approvalQueue.bindHook(this.#binding.hookController(undefined, addressedOnly), callback, {
+      title: addressedOnly ? "Receive Telegram messages meant for the bot" : "Receive your Telegram messages",
+      description: `Deliver ${whichMessages(addressedOnly)} in your linked Telegram chats, every ` +
+        "press of a button under its messages there, reactions to messages there, and answers to its polls.",
     });
   }
 }
@@ -806,6 +828,22 @@ export class TelegramChatSessionImpl extends RpcTarget implements TelegramChat {
     return this.#handle(pendingId(actionId));
   }
 
+  async sendLocation(latitude: number, longitude: number, options?: TelegramLocationOptions)
+      : Promise<TelegramMessageHandle> {
+    const location = validateLocation(latitude, longitude, options);
+    const chat = await this.#chat();
+    const actionId = await this.#binding.queue(
+      { type: "location", chatId: this.#chatId, location }, chat.title, this.#approvalQueue);
+    return this.#handle(pendingId(actionId));
+  }
+
+  async showActivity(activity?: TelegramActivity): Promise<void> {
+    const shown = validateActivity(activity);
+    const chat = await this.#chat();
+    await this.#binding.queue(
+      { type: "activity", chatId: this.#chatId, activity: shown }, chat.title, this.#approvalQueue);
+  }
+
   getMessage(messageId: string): TelegramMessageHandle {
     if (!isMessageId(messageId) && pendingActionId(messageId) === undefined) {
       throw new TelegramError("BAD_REQUEST", `"${messageId}" is not a message id.`);
@@ -813,15 +851,32 @@ export class TelegramChatSessionImpl extends RpcTarget implements TelegramChat {
     return this.#handle(messageId);
   }
 
-  async subscribe(callback: RpcStub<TelegramHookTarget>): Promise<void> {
+  async subscribe(callback: RpcStub<TelegramHookTarget>, options?: TelegramSubscribeOptions): Promise<void> {
+    const addressedOnly = addressedOnlyOf(options);
     const chat = await this.#chat();
     // @ts-expect-error Worker RPC's mapped types can't relate the controller's Fetcher to itself.
-    await this.#approvalQueue.bindHook(this.#binding.hookController(this.#chatId), callback, {
-      title: `Receive Telegram messages in ${chat.title}`,
-      description: `Deliver every message the bot receives in ${chat.title}, every press of a ` +
-        "button under its messages there, and reactions to messages there.",
+    await this.#approvalQueue.bindHook(this.#binding.hookController(this.#chatId, addressedOnly), callback, {
+      title: addressedOnly
+        ? `Receive Telegram messages meant for the bot in ${chat.title}`
+        : `Receive Telegram messages in ${chat.title}`,
+      description: `Deliver ${whichMessages(addressedOnly)} in ${chat.title}, every press of a ` +
+        "button under its messages there, reactions to messages there, and answers to its polls.",
     });
   }
+}
+
+/** Whether a subscription asked for only the messages meant for the bot. Throws for any other filter. */
+function addressedOnlyOf(options: TelegramSubscribeOptions | undefined): boolean {
+  if (options?.only === undefined) return false;
+  if (options.only !== "addressed") throw new TelegramError("BAD_REQUEST", 'only must be "addressed", or left out.');
+  return true;
+}
+
+function whichMessages(addressedOnly: boolean): string {
+  return addressedOnly
+    ? "the messages the bot receives that are meant for it (a private chat's, and in a group those that " +
+      "mention it or reply to it)"
+    : "every message the bot receives";
 }
 
 /**
@@ -951,6 +1006,9 @@ export class TelegramMessageHandleImpl extends RpcTarget implements TelegramMess
     const current = await this.#read();
     if (current.poll) {
       throw new TelegramError("BAD_REQUEST", "A poll's question and options cannot be changed once it is sent.");
+    }
+    if (current.location) {
+      throw new TelegramError("BAD_REQUEST", "A location has no text to change; delete it and send another.");
     }
     // A caption may be emptied and is shorter than a message; a message needs some text.
     if (current.attachment !== undefined) validateCaption(text);

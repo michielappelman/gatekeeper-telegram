@@ -6,8 +6,8 @@
 
 import { buildDescription } from "@gadgets/gatekeeper-kit/action-description";
 import type { ActionDescription, ActionKind } from "@gadgets/workshop-shared/gatekeeper";
-import type { PollSpec, SendOptions } from "./telegram-api";
-import type { TelegramButton, TelegramChatInfo, TelegramMessage } from "./types";
+import type { LocationSpec, PollSpec, SendOptions } from "./telegram-api";
+import type { TelegramActivity, TelegramButton, TelegramChatInfo, TelegramMessage } from "./types";
 
 /** A file kept until its send is approved: what it is, and how many chunks hold its bytes. */
 export type StoredFile = {
@@ -31,7 +31,15 @@ export type PendingAction = { chatId: string; submittedAt: number } & (
   | { type: "react"; messageId: string; emoji: string | null }
   | { type: "poll"; poll: PollSpec }
   | { type: "closePoll"; messageId: string }
+  | { type: "location"; location: LocationSpec }
+  | { type: "activity"; activity: TelegramActivity }
 );
+
+/**
+ * How long after it was asked for "typing…" is still worth showing. Approved later than this, it
+ * is not sent: the moment it was for has passed.
+ */
+export const ACTIVITY_FRESH_MS = 15_000;
 
 /** `PendingAction` without what the binding fills in when it queues one. */
 export type NewAction = PendingAction extends infer A
@@ -48,7 +56,9 @@ export type NewAction = PendingAction extends infer A
  * the bot told people, a reaction is one emoji. `update-message` covered both for a day; it kept
  * the edits, so a rule someone enabled then covers less than it did, never more.
  */
-export type RuleFamily = "send-message" | "send-media" | "update-message" | "react-message" | "send-poll";
+export type RuleFamily =
+  | "send-message" | "send-media" | "update-message" | "react-message" | "send-poll"
+  | "send-location" | "show-activity";
 
 const FAMILY_LABEL: Record<RuleFamily, string> = {
   "send-message": "Send Telegram messages",
@@ -58,10 +68,15 @@ const FAMILY_LABEL: Record<RuleFamily, string> = {
   // Its own rule, added with polls: an existing rule never starts covering something new. Closing
   // a poll goes with sending one, being the end of the same thing.
   "send-poll": "Send and close Telegram polls",
+  // Where something is: content of its own kind, so a rule of its own.
+  "send-location": "Send Telegram locations",
+  // "typing…": no content at all, and useless unless it shows at once, so it is only worth
+  // anything with this rule enabled.
+  "show-activity": "Show the bot typing",
 };
 
-/** Families that act on messages already in a chat, rather than sending to it. */
-const IN_CHAT = new Set<RuleFamily>(["update-message", "react-message"]);
+/** Families that act in a chat, rather than sending something to it. */
+const IN_CHAT = new Set<RuleFamily>(["update-message", "react-message", "show-activity"]);
 
 export const RULE_FAMILIES = Object.keys(FAMILY_LABEL) as RuleFamily[];
 
@@ -105,6 +120,8 @@ export function familyOf(action: NewAction): RuleFamily | undefined {
     case "react": return "react-message";
     case "poll":
     case "closePoll": return "send-poll";
+    case "location": return "send-location";
+    case "activity": return "show-activity";
     // Opt-out rule 1 of the write-gatekeeper skill: it deletes content.
     case "delete": return undefined;
   }
@@ -255,6 +272,35 @@ export function describeAction(action: NewAction, context: Context): ActionDescr
       };
     }
 
+    case "location": {
+      const { latitude, longitude, options } = action.location;
+      const place = options.name !== undefined;
+      const builder = buildDescription(
+        `Send this ${place ? "place" : "location"} to ${chatTitle} as @${botUsername}.`)
+        .inline("Chat", chatTitle);
+      if (options.name !== undefined) builder.inline("Name", options.name);
+      if (options.address !== undefined) builder.inline("Address", options.address);
+      builder.inline("Coordinates", `${latitude}, ${longitude}`);
+      if (options.replyTo !== undefined) builder.inline("In reply to", options.replyTo);
+      return {
+        title: `Send a ${place ? "place" : "location"} to ${chatTitle} on Telegram`,
+        ...builder.finish(), implementsRevert: false, ...policy(kind),
+      };
+    }
+
+    case "activity": {
+      const builder = buildDescription(
+        `Show ${chatTitle} that @${botUsername} is busy ("${action.activity}") for a few seconds. ` +
+        `Nothing is sent. Approved more than ${ACTIVITY_FRESH_MS / 1000} seconds after it was asked ` +
+        "for, it is skipped: enable this rule to have it show when it matters.")
+        .inline("Chat", chatTitle)
+        .inline("Shows", action.activity);
+      return {
+        title: `Show the bot busy in ${chatTitle} on Telegram`,
+        ...builder.finish(), implementsRevert: false, ...policy(kind),
+      };
+    }
+
     case "closePoll": {
       const builder = buildDescription(
         `Close one of @${botUsername}'s polls in ${chatTitle}. Nobody can vote or change their vote ` +
@@ -300,7 +346,8 @@ export function pendingActionId(messageId: string): number | undefined {
 
 /** A queued send as the message it will be, or `undefined` for an action that sends nothing. */
 export function pendingMessage(actionId: number, action: PendingAction): TelegramMessage | undefined {
-  if (action.type !== undefined && action.type !== "text" && action.type !== "media" && action.type !== "poll") {
+  if (action.type !== undefined && action.type !== "text" && action.type !== "media" &&
+      action.type !== "poll" && action.type !== "location") {
     return undefined;
   }
   const base = {
@@ -309,6 +356,19 @@ export function pendingMessage(actionId: number, action: PendingAction): Telegra
     sentAt: new Date(action.submittedAt).toISOString(),
     fromBot: true,
   };
+  if (action.type === "location") {
+    const { latitude, longitude, options } = action.location;
+    return {
+      ...base,
+      attachment: "location",
+      location: {
+        latitude, longitude,
+        ...(options.name !== undefined ? { name: options.name } : {}),
+        ...(options.address !== undefined ? { address: options.address } : {}),
+      },
+      ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+    };
+  }
   if (action.type === "poll") {
     const { question, options, settings } = action.poll;
     return {
