@@ -7,7 +7,8 @@ const FILE_BYTES = new TextEncoder().encode("picture bytes");
 
 /**
  * Telegram's Bot API, as far as the hub's tests reach it. A send echoes the message it was given
- * (as message 900), an edit echoes the edited message, and file "f-photo" downloads as
+ * (as message 900), a poll comes back with no votes, closing one reports 3 votes to 1, an edit
+ * echoes the edited message, and file "f-photo" downloads as
  * `FILE_BYTES`; "f-huge" claims to be too large to read.
  */
 async function fakeTelegram(request: Request): Promise<Response> {
@@ -52,6 +53,20 @@ async function fakeTelegram(request: Request): Promise<Response> {
     case "editMessageText": return message({ text: fields.text, edit_date: 1_800_000_100 });
     case "editMessageCaption": return message({ photo: [{ file_id: "f-photo" }], caption: fields.caption });
     case "editMessageReplyMarkup": return message({ text: "kept text" });
+    case "sendPoll": return message({
+      poll: {
+        id: `poll-${fields.question}`, question: fields.question,
+        options: fields.options.map((option: { text: string }) => ({ text: option.text, voter_count: 0 })),
+        total_voter_count: 0, is_closed: false, is_anonymous: fields.is_anonymous,
+        type: fields.type, allows_multiple_answers: fields.allows_multiple_answers,
+        // As Telegram does: the right answer of an open quiz is not part of what it returns.
+      },
+    });
+    case "stopPoll": return ok({
+      id: "poll-final", question: "Pizza or pasta?",
+      options: [{ text: "Pizza", voter_count: 3 }, { text: "Pasta", voter_count: 1 }],
+      total_voter_count: 4, is_closed: true, is_anonymous: true, type: "regular", allows_multiple_answers: false,
+    });
     case "deleteMessage": return ok(true);
     case "setMessageReaction":
       return fields.reaction?.[0]?.emoji === "🦖"

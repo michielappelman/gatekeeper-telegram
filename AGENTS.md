@@ -9,8 +9,8 @@ approval-controlled connection to a user's chats with the deployment's one Teleg
 - `BOT_RESOURCE` (`https://t.me/<bot>`) binds all of the user's linked chats, including ones
   linked later.
 
-Agents read the messages the bot received, queue sends, edits, button changes, reactions and
-deletes for approval, and receive messages, button presses and reactions through hooks.
+Agents read the messages the bot received, queue sends, polls, edits, button changes, reactions
+and deletes for approval, and receive messages, button presses and reactions through hooks.
 
 This repository is normally a Git submodule under `cloudflare-os-starter/packages/`. It is not a
 standalone npm package: `@gadgets/*` dependencies resolve from the consuming Cloudflare OS
@@ -70,7 +70,7 @@ Identity that is already deployed:
 
 - Resource `urlPattern`s are permanent. Changing one breaks every existing binding.
 - Auto-approval tags are stored in users' rules: `send-message`, `send-media`, `update-message`,
-  `react-message`, and the per-group form `<family>:chat:<chat id>`. Never rename a tag, and never
+  `react-message`, `send-poll` (sending a poll and closing one), and the per-group form `<family>:chat:<chat id>`. Never rename a tag, and never
   let an existing tag start covering something new. A new kind of action gets a new tag.
 - Durable Object migrations in `cloudflare.config.ts` are append-only. Never edit or reorder a
   deployed tag. `TelegramBotHub` is addressed as `getByName("bot")`; that name is identity too.
@@ -150,6 +150,11 @@ When changing protocol code:
 
 - The hub keeps the newest 1,000 messages per chat (`MESSAGES_KEPT_PER_CHAT`). Telegram has no
   history a bot can read back, so what is trimmed is gone; a handle to a trimmed message throws.
+- A poll the bot sent is found again through the hub's `polls` table (Telegram's poll id to chat
+  and message): a `poll` update names only the poll. The update replaces the kept message's poll
+  and reaches no hook. Rows go with their chat or message; an update for a poll whose message is
+  no longer kept drops the row. Telegram leaves a quiz's right answer out of an open poll's state,
+  so `#updatePoll` keeps the one the bot chose.
 - Hook registrations are per account, optionally per chat. Deliveries (message, press, reaction)
   go through gatekeeper-kit's `HookDeliveryQueue` with retries, driven by the hub's alarm, which
   also runs the daily webhook check.

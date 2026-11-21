@@ -31,7 +31,10 @@ describe("rules", () => {
   });
 
   it("give pictures and files, edits, and reactions tags of their own", () => {
-    expect(RULE_FAMILIES).toEqual(["send-message", "send-media", "update-message", "react-message"]);
+    expect(RULE_FAMILIES).toEqual(["send-message", "send-media", "update-message", "react-message", "send-poll"]);
+    expect(chatKind("send-poll")).toEqual({ tag: "send-poll", label: "Send and close Telegram polls" });
+    expect(groupKind("send-poll", { id: "-100", title: "Family" }))
+      .toEqual({ tag: "send-poll:chat:-100", label: "Send and close Telegram polls to Family" });
     expect(selfKind("send-media").label).toBe("Send Telegram pictures and files to yourself");
     expect(chatKind("update-message")).toEqual({ tag: "update-message", label: "Edit Telegram messages" });
     expect(chatKind("react-message")).toEqual({ tag: "react-message", label: "React to Telegram messages" });
@@ -53,6 +56,9 @@ describe("rules", () => {
     // A reaction is never approved by the rule for edits, nor an edit by the one for reactions.
     expect(family({ type: "react", messageId: "7", emoji: "👍" })).toBe("react-message");
     expect(family({ type: "delete", messageId: "7" })).toBeUndefined();
+    // Polls have a rule of their own: none that existed before them covers one.
+    expect(family({ type: "poll", poll: { question: "q", options: ["a", "b"], settings: {} } })).toBe("send-poll");
+    expect(family({ type: "closePoll", messageId: "7" })).toBe("send-poll");
   });
 });
 
@@ -187,5 +193,71 @@ describe("kept file bytes", () => {
     expect(readBlob(kv, 9, file)).toBeUndefined();
     deleteBlob(kv, 9, chunks);
     expect(kv.map.size).toBe(0);
+  });
+});
+
+describe("polls", () => {
+  const poll = { question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: {} };
+
+  it("show the approver the question, every option and how voting works", () => {
+    const description = describeAction({ type: "poll", chatId: "-100", poll }, { ...CONTEXT, kind: chatKind("send-poll") });
+    expect(description.title).toBe("Send a poll to Family on Telegram");
+    expect(description).toMatchObject({ autoApprovable: true, actionKind: { tag: "send-poll" }, implementsRevert: false });
+    const shown = JSON.stringify(description);
+    for (const part of ["Pizza or pasta?", "Pizza", "Pasta", "Anonymous: only the totals show", "One per person"]) {
+      expect(shown).toContain(part);
+    }
+  });
+
+  it("say when votes are public, several answers are allowed, and when it closes", () => {
+    const shown = JSON.stringify(describeAction({
+      type: "poll", chatId: "-100",
+      poll: { ...poll, settings: { anonymous: false, multipleAnswers: true, openFor: 60, replyTo: "7" } },
+    }, { ...CONTEXT, kind: undefined }));
+    for (const part of ["Everyone in the chat can see who voted for what", "Several per person", "60 seconds", "In reply to"]) {
+      expect(shown).toContain(part);
+    }
+  });
+
+  it("mark a quiz's right answer and show its explanation", () => {
+    const description = describeAction({
+      type: "poll", chatId: "-100",
+      poll: { question: "2 + 2?", options: ["3", "4"], settings: { correctOption: 1, explanation: "Count again." } },
+    }, { ...CONTEXT, kind: undefined });
+    expect(description.title).toBe("Send a quiz to Family on Telegram");
+    expect(description.autoApprovable).toBe(false);
+    const shown = JSON.stringify(description);
+    expect(shown).toContain("4 (the right answer)");
+    expect(shown).not.toContain("3 (the right answer)");
+    expect(shown).toContain("Count again.");
+  });
+
+  it("read as a message with no votes while waiting to be sent", () => {
+    expect(pendingMessage(4, { type: "poll", chatId: "5", poll: { ...poll, settings: { replyTo: "2" } }, submittedAt: 0 })).toEqual({
+      id: "pending-4", chatId: "5", sentAt: "1970-01-01T00:00:00.000Z", fromBot: true, attachment: "poll",
+      poll: {
+        question: "Pizza or pasta?", options: [{ text: "Pizza", votes: 0 }, { text: "Pasta", votes: 0 }],
+        totalVoters: 0, closed: false, anonymous: true, multipleAnswers: false,
+      },
+      replyTo: "2",
+    });
+  });
+
+  it("show as closed once their closing is queued, and name the poll to the approver", () => {
+    const kept = {
+      id: "7", chatId: "5", sentAt: "2030-01-01T00:00:00.000Z", fromBot: true, attachment: "poll",
+      poll: {
+        question: "Pizza or pasta?", options: [{ text: "Pizza", votes: 2 }, { text: "Pasta", votes: 1 }],
+        totalVoters: 3, closed: false, anonymous: true, multipleAnswers: false,
+      },
+    };
+    const closing = { type: "closePoll" as const, chatId: "5", messageId: "7", submittedAt: 1 };
+    expect(withPendingChanges([kept], [closing])[0].poll?.closed).toBe(true);
+    expect(withPendingChanges([kept], [{ ...closing, chatId: "6" }])[0].poll?.closed).toBe(false);
+    expect(pendingMessage(5, closing)).toBeUndefined();
+    const description = describeAction(closing, { ...CONTEXT, kind: chatKind("send-poll"), target: kept });
+    expect(description.title).toBe("Close a Telegram poll in Family");
+    expect(JSON.stringify(description)).toContain("Pizza or pasta?");
+    expect(JSON.stringify(description)).toContain("cannot be opened again");
   });
 });

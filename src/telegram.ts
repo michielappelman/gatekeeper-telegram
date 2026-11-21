@@ -58,6 +58,7 @@ import {
   validateButtons,
   validateCaption,
   validateOptions,
+  validatePoll,
   normalizeReaction,
   validateSend,
   validateUpload,
@@ -74,6 +75,7 @@ import type {
   TelegramMessage,
   TelegramMessageHandle,
   TelegramMessagePage,
+  TelegramPollSettings,
   TelegramSendOptions,
   TelegramUpload,
 } from "./types";
@@ -533,6 +535,14 @@ export class TelegramGatekeeperImpl extends DurableObject<Env, TelegramGatekeepe
         case "delete":
           await hubStub.deleteMessage(accountId, chatId, action.messageId);
           break;
+        case "poll": {
+          const sent = await hubStub.sendPoll(accountId, chatId, action.poll);
+          this.#rememberSent(actionId, sent.id);
+          break;
+        }
+        case "closePoll":
+          await hubStub.closePoll(accountId, chatId, action.messageId);
+          break;
         case "react":
           await hubStub.react(accountId, chatId, action.messageId, action.emoji);
           break;
@@ -787,6 +797,15 @@ export class TelegramChatSessionImpl extends RpcTarget implements TelegramChat {
     return this.#handle(pendingId(actionId));
   }
 
+  async sendPoll(question: string, options: string[], settings?: TelegramPollSettings)
+      : Promise<TelegramMessageHandle> {
+    const poll = validatePoll(question, options, settings);
+    const chat = await this.#chat();
+    const actionId = await this.#binding.queue(
+      { type: "poll", chatId: this.#chatId, poll }, chat.title, this.#approvalQueue);
+    return this.#handle(pendingId(actionId));
+  }
+
   getMessage(messageId: string): TelegramMessageHandle {
     if (!isMessageId(messageId) && pendingActionId(messageId) === undefined) {
       throw new TelegramError("BAD_REQUEST", `"${messageId}" is not a message id.`);
@@ -930,6 +949,9 @@ export class TelegramMessageHandleImpl extends RpcTarget implements TelegramMess
     const chat = await this.#chat();
     const messageId = await this.#ownSent();
     const current = await this.#read();
+    if (current.poll) {
+      throw new TelegramError("BAD_REQUEST", "A poll's question and options cannot be changed once it is sent.");
+    }
     // A caption may be emptied and is shorter than a message; a message needs some text.
     if (current.attachment !== undefined) validateCaption(text);
     else validateSend(text, editOptions);
@@ -951,6 +973,16 @@ export class TelegramMessageHandleImpl extends RpcTarget implements TelegramMess
     const chat = await this.#chat();
     const messageId = await this.#ownSent();
     await this.#binding.queue({ type: "delete", chatId: this.#chatId, messageId }, chat.title, this.#approvalQueue);
+  }
+
+  async closePoll(): Promise<void> {
+    const chat = await this.#chat();
+    const messageId = await this.#ownSent();
+    // As it reads now, so a poll whose closing already waits is not closed twice.
+    const { poll } = await this.#read();
+    if (!poll) throw new TelegramError("BAD_REQUEST", "That message carries no poll.");
+    if (poll.closed) throw new TelegramError("BAD_REQUEST", "That poll is already closed.");
+    await this.#binding.queue({ type: "closePoll", chatId: this.#chatId, messageId }, chat.title, this.#approvalQueue);
   }
 
   async react(emoji: string | null): Promise<void> {

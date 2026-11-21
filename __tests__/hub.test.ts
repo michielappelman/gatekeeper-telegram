@@ -3,7 +3,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { addGroupButton, REPLIES } from "../src/commands";
 import type { TelegramBotHub } from "../src/hub";
-import type { WireMessage } from "../src/telegram-api";
+import { WEBHOOK_VERSION, type WireMessage } from "../src/telegram-api";
 
 const TOKEN = "123456789:AAEexampleexampleexampleexample123";
 const SECRET = "s".repeat(64);
@@ -26,7 +26,7 @@ async function setUpHub() {
   await runInDurableObject(stub, async (_instance, state) => {
     state.storage.kv.put("secret", SECRET);
     state.storage.kv.put("setup", {
-      fingerprint: fp, bot: BOT, webhookUrl: "http://localhost:8787/gatekeeper/telegram/webhook/bot", checkedAt: Date.now(), webhookVersion: 3,
+      fingerprint: fp, bot: BOT, webhookUrl: "http://localhost:8787/gatekeeper/telegram/webhook/bot", checkedAt: Date.now(), webhookVersion: WEBHOOK_VERSION,
     });
   });
   return stub;
@@ -477,6 +477,101 @@ describe("pictures, files and changes", () => {
     expect(await stub.getMessage(ANN, "-100", "900")).toBeNull();
   });
 
+  it("send a poll, follow its votes, and close it with the final counts", async () => {
+    const stub = await groupHub();
+    const spec = { question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: {} };
+    const sent = await stub.sendPoll(ANN, "-100", spec);
+    expect(sent).toMatchObject({
+      id: "900", fromBot: true, attachment: "poll",
+      poll: {
+        question: "Pizza or pasta?", options: [{ text: "Pizza", votes: 0 }, { text: "Pasta", votes: 0 }],
+        totalVoters: 0, closed: false, anonymous: true, multipleAnswers: false,
+      },
+    });
+
+    // Telegram reports the poll's new state by the poll's id alone.
+    const state = (pizza: number, pasta: number, id = "poll-Pizza or pasta?") => ({
+      update_id: 5000 + pizza + pasta,
+      poll: {
+        id, question: "Pizza or pasta?",
+        options: [{ text: "Pizza", voter_count: pizza }, { text: "Pasta", voter_count: pasta }],
+        total_voter_count: pizza + pasta, is_closed: false, is_anonymous: true,
+      },
+    });
+    expect(await stub.receiveUpdate(SECRET, state(2, 1))).toEqual({ accepted: true });
+    expect((await stub.getMessage(ANN, "-100", "900"))?.poll).toMatchObject({
+      options: [{ text: "Pizza", votes: 2 }, { text: "Pasta", votes: 1 }], totalVoters: 3, closed: false,
+    });
+    // A poll this bot never sent changes nothing, and neither does a state without the secret.
+    await stub.receiveUpdate(SECRET, state(9, 9, "someone-elses-poll"));
+    expect(await stub.receiveUpdate("wrong", state(7, 7))).toEqual({ accepted: false });
+    expect((await stub.getMessage(ANN, "-100", "900"))?.poll?.totalVoters).toBe(3);
+    // Votes reach no hook: they show when the message is read.
+    expect(await queuedFor(stub)).toEqual([]);
+
+    expect((await stub.closePoll(ANN, "-100", "900")).poll).toMatchObject({
+      options: [{ text: "Pizza", votes: 3 }, { text: "Pasta", votes: 1 }], totalVoters: 4, closed: true,
+    });
+    expect((await stub.getMessage(ANN, "-100", "900"))?.poll?.closed).toBe(true);
+  });
+
+  it("remember a quiz's right answer, which Telegram leaves out while it is open", async () => {
+    const stub = await groupHub();
+    const sent = await stub.sendPoll(ANN, "-100", {
+      question: "2 + 2?", options: ["3", "4"], settings: { correctOption: 1 },
+    });
+    expect(sent.poll?.correctOption).toBe(1);
+    await stub.receiveUpdate(SECRET, {
+      update_id: 6000,
+      poll: {
+        id: "poll-2 + 2?", question: "2 + 2?", options: [{ text: "3", voter_count: 0 }, { text: "4", voter_count: 1 }],
+        total_voter_count: 1,
+      },
+    });
+    expect((await stub.getMessage(ANN, "-100", "900"))?.poll).toMatchObject({ totalVoters: 1, correctOption: 1 });
+  });
+
+  it("only close the bot's own polls, in the account's own chats, and forget a deleted poll", async () => {
+    const stub = await groupHub();
+    const failing = (call: (hub: TelegramBotHub) => Promise<unknown>) => runInDurableObject(stub, call);
+    await stub.send(ANN, "-100", "Order?", {});
+    await expect(failing(hub => hub.closePoll(ANN, "-100", "900"))).rejects.toThrow("carries no poll");
+
+    const spec = { question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: {} };
+    await stub.sendPoll(ANN, "-100", spec);
+    await expect(failing(hub => hub.closePoll(BEN, "-100", "900"))).rejects.toThrow("no longer linked");
+    await expect(failing(hub => hub.sendPoll(BEN, "-100", spec))).rejects.toThrow("no longer linked");
+
+    const polls = () => runInDurableObject(stub, async (_instance, state) =>
+      state.storage.sql.exec("SELECT poll_id FROM polls").toArray().length);
+    expect(await polls()).toBe(1);
+    await stub.deleteMessage(ANN, "-100", "900");
+    expect(await polls()).toBe(0);
+  });
+
+  it("show a poll someone else posted, as it was when it arrived", async () => {
+    const stub = await groupHub();
+    const theirs = update("", 5, GROUP);
+    const { text: _none, ...message } = theirs.message;
+    await stub.receiveUpdate(SECRET, {
+      ...theirs,
+      message: {
+        ...message,
+        poll: {
+          id: "theirs", question: "Walk?", options: [{ text: "Yes", voter_count: 1 }, { text: "No", voter_count: 0 }],
+          total_voter_count: 1, is_anonymous: false, allows_multiple_answers: true,
+        },
+      },
+    });
+    const kept = await stub.getMessage(ANN, "-100", String(message.message_id));
+    expect(kept).toMatchObject({
+      fromBot: false, attachment: "poll",
+      poll: { question: "Walk?", totalVoters: 1, anonymous: false, multipleAnswers: true, closed: false },
+    });
+    await expect(runInDurableObject(stub, (hub: TelegramBotHub) =>
+      hub.closePoll(ANN, "-100", String(message.message_id)))).rejects.toThrow("Only the bot's own");
+  });
+
   it("edit a picture's caption rather than its text", async () => {
     const stub = await groupHub();
     await stub.sendMedia(ANN, "-100", "photo", FILE, { caption: "look" });
@@ -528,6 +623,6 @@ describe("the webhook registration", () => {
     });
     expect((await stub.getBot()).username).toBe("family_bot");
     expect(await runInDurableObject(stub, async (_instance, state) =>
-      state.storage.kv.get<{ webhookVersion?: number }>("setup")?.webhookVersion)).toBe(3);
+      state.storage.kv.get<{ webhookVersion?: number }>("setup")?.webhookVersion)).toBe(WEBHOOK_VERSION);
   });
 });

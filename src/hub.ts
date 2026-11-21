@@ -27,18 +27,24 @@ import {
   getMe,
   getWebhookUrl,
   messageFile,
+  messagePollId,
   sendMedia,
   sendMessage,
+  sendPoll,
   setReaction,
   setWebhook,
+  stopPoll,
   TelegramError,
   toChatInfo,
   toMessage,
+  toPoll,
   toUser,
   updateMessage,
+  updatePoll,
   updatePress,
   updateReaction,
   WEBHOOK_VERSION,
+  type PollSpec,
   type SendOptions,
   type UploadFile,
   type WireMessage,
@@ -53,6 +59,7 @@ import type {
   TelegramFileContent,
   TelegramMessage,
   TelegramMessageHook,
+  TelegramPoll,
 } from "./types";
 
 const logger = createLogger<{ vendorId: string; code: string }>({
@@ -183,6 +190,9 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     if (!sql.exec<{ name: string }>("PRAGMA table_info(messages)").toArray().some(column => column.name === "file_id")) {
       sql.exec("ALTER TABLE messages ADD COLUMN file_id TEXT");
     }
+    // Which message each poll the bot sent is in: an update about a poll names only the poll.
+    sql.exec(`CREATE TABLE IF NOT EXISTS polls (
+      poll_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER NOT NULL)`);
     // Left by a version that had groups approved in Cloudflare OS.
     sql.exec("DROP TABLE IF EXISTS group_requests");
   }
@@ -279,6 +289,7 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
   }
 
   #dropChat(chatId: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM polls WHERE chat_id = ?", chatId);
     this.ctx.storage.sql.exec("DELETE FROM messages WHERE chat_id = ?", chatId);
     this.ctx.storage.sql.exec("DELETE FROM chats WHERE id = ?", chatId);
   }
@@ -359,6 +370,11 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     const reaction = updateReaction(update);
     if (setup && reaction) {
       await this.#receiveReaction(reaction, now);
+      return { accepted: true };
+    }
+    const poll = updatePoll(update);
+    if (setup && poll) {
+      this.#receivePoll(poll.id, poll.poll);
       return { accepted: true };
     }
     const wire = updateMessage(update);
@@ -446,6 +462,39 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
       },
       chatTitle: row.title,
     }, now);
+  }
+
+  /**
+   * The new state of a poll: kept with the message that carries it, when the bot sent that poll to
+   * a chat that is still linked and the message is still kept. Any other poll is none of this
+   * bot's, and its state is dropped. No hook is told: the counts show when the message is read.
+   */
+  #receivePoll(pollId: string, poll: TelegramPoll): void {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ chat_id: string; message_id: number }>(
+      "SELECT chat_id, message_id FROM polls WHERE poll_id = ?", pollId).toArray()[0];
+    if (!row) return;
+    const stored = this.#owner(row.chat_id) !== undefined
+      ? this.#stored(row.chat_id, String(row.message_id))
+      : undefined;
+    if (!stored?.message.poll) {
+      sql.exec("DELETE FROM polls WHERE poll_id = ?", pollId);
+      return;
+    }
+    this.#updatePoll(stored.message, poll);
+  }
+
+  /** Replaces a kept message's poll, keeping what only the bot knows of it. */
+  #updatePoll(message: TelegramMessage, poll: TelegramPoll): TelegramMessage {
+    // Telegram leaves the right answer out of the state of a quiz that is still open.
+    const correctOption = poll.correctOption ?? message.poll?.correctOption;
+    const updated: TelegramMessage = {
+      ...message, poll: { ...poll, ...(correctOption !== undefined ? { correctOption } : {}) },
+    };
+    this.ctx.storage.sql.exec(
+      "UPDATE messages SET body = ? WHERE chat_id = ? AND id = ?",
+      JSON.stringify(updated), message.chatId, Number(message.id));
+    return updated;
   }
 
   #notice(chatId: string, now: number): WebhookReply | undefined {
@@ -574,6 +623,32 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     return this.#keep(await sendMedia(this.#token(), kind, chatId, file, options));
   }
 
+  /** Sends a poll as the bot to one of the account's chats, and remembers which message it is in. */
+  async sendPoll(accountId: string, chatId: string, poll: PollSpec): Promise<TelegramMessage> {
+    this.#requireOwned(accountId, chatId);
+    await this.ensureSetup();
+    const wire = await sendPoll(this.#token(), chatId, poll);
+    const message = await this.#keep(wire);
+    const pollId = messagePollId(wire);
+    if (pollId !== undefined) {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO polls (poll_id, chat_id, message_id) VALUES (?, ?, ?)",
+        pollId, chatId, Number(message.id));
+    }
+    // What Telegram returns for a quiz may leave the right answer out; the bot chose it.
+    return poll.settings.correctOption !== undefined && message.poll
+      ? this.#updatePoll(message, { ...message.poll, correctOption: poll.settings.correctOption })
+      : message;
+  }
+
+  /** Closes one of the bot's own polls, and keeps its final counts. */
+  async closePoll(accountId: string, chatId: string, messageId: string): Promise<TelegramMessage> {
+    const { message } = this.#ownMessage(accountId, chatId, messageId);
+    if (!message.poll) throw new TelegramError("BAD_REQUEST", "That message carries no poll.");
+    const final = toPoll(await stopPoll(this.#token(), chatId, messageId));
+    return this.#updatePoll(message, final ?? { ...message.poll, closed: true });
+  }
+
   /** Replaces the text (or caption) and buttons of one of the bot's own messages. */
   async editMessage(
       accountId: string, chatId: string, messageId: string, text: string,
@@ -595,6 +670,7 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
   async deleteMessage(accountId: string, chatId: string, messageId: string): Promise<void> {
     this.#ownMessage(accountId, chatId, messageId);
     await deleteMessage(this.#token(), chatId, messageId);
+    this.ctx.storage.sql.exec("DELETE FROM polls WHERE chat_id = ? AND message_id = ?", chatId, Number(messageId));
     this.ctx.storage.sql.exec("DELETE FROM messages WHERE chat_id = ? AND id = ?", chatId, Number(messageId));
   }
 
@@ -657,6 +733,7 @@ export class TelegramBotHub extends DurableObject<HubEnv> {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM links WHERE account_id = ?", accountId);
     sql.exec("DELETE FROM codes WHERE account_id = ?", accountId);
+    sql.exec("DELETE FROM polls WHERE chat_id IN (SELECT id FROM chats WHERE owner = ?)", accountId);
     sql.exec("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE owner = ?)", accountId);
     sql.exec("DELETE FROM chats WHERE owner = ?", accountId);
     const keys = [...this.ctx.storage.kv.list<HookRegistration>({ prefix: "reg:" })]

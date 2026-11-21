@@ -11,6 +11,8 @@ import type {
   TelegramButton,
   TelegramChatInfo,
   TelegramMessage,
+  TelegramPoll,
+  TelegramPollSettings,
   TelegramSender,
 } from "./types";
 
@@ -28,6 +30,14 @@ export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
  */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 /** Limits on the buttons under one message: Telegram allows more, a phone screen does not. */
+/** Telegram's limits on a poll. */
+export const MAX_POLL_QUESTION_LENGTH = 300;
+export const MIN_POLL_OPTIONS = 2;
+export const MAX_POLL_OPTIONS = 10;
+export const MAX_POLL_OPTION_LENGTH = 100;
+export const MAX_POLL_EXPLANATION_LENGTH = 200;
+export const MIN_POLL_OPEN_SECONDS = 5;
+export const MAX_POLL_OPEN_SECONDS = 600;
 export const MAX_BUTTON_ROWS = 10;
 export const MAX_BUTTONS_PER_ROW = 8;
 export const MAX_BUTTONS = 40;
@@ -201,12 +211,25 @@ export type WireMessageReaction = {
   new_reaction: WireReaction[];
 };
 
+/** A poll, as a message carries it and as a `poll` update reports its new state. */
+export type WirePoll = {
+  id: string;
+  question: string;
+  options: { text: string; voter_count: number }[];
+  total_voter_count: number;
+  is_closed?: boolean;
+  is_anonymous?: boolean;
+  allows_multiple_answers?: boolean;
+  correct_option_id?: number;
+};
+
 export type WireUpdate = {
   update_id: number;
   message?: WireMessage;
   channel_post?: WireMessage;
   callback_query?: WireCallbackQuery;
   message_reaction?: WireMessageReaction;
+  poll?: WirePoll;
 };
 
 /**
@@ -215,9 +238,12 @@ export type WireUpdate = {
  *
  * `message_reaction` is one Telegram never sends unless it is listed. Anonymous totals
  * (`message_reaction_count`, channels) are not asked for: they name nobody.
+ *
+ * `poll` reports the new state of a poll the bot sent, which is how its vote counts stay current.
+ * `poll_answer` (who chose what, in a poll that is not anonymous) is not asked for.
  */
-export const ALLOWED_UPDATES = ["message", "channel_post", "callback_query", "message_reaction"];
-export const WEBHOOK_VERSION = 3;
+export const ALLOWED_UPDATES = ["message", "channel_post", "callback_query", "message_reaction", "poll"];
+export const WEBHOOK_VERSION = 4;
 
 // ---------------------------------------------------------------------------
 // Calls
@@ -299,6 +325,33 @@ export async function sendMedia(
   if (options.caption) form.set("caption", options.caption);
   form.set(kind, new Blob([file.bytes as Uint8Array<ArrayBuffer>], { type: file.mediaType }), file.filename);
   return callApiForm<WireMessage>(token, kind === "photo" ? "sendPhoto" : "sendDocument", form, fetchFn);
+}
+
+/** A poll as it is sent: what was asked for, without keys left undefined. */
+export type PollSpec = { question: string; options: string[]; settings: TelegramPollSettings };
+
+export async function sendPoll(
+    token: string, chatId: string, poll: PollSpec, fetchFn?: FetchLike): Promise<WireMessage> {
+  const { settings } = poll;
+  return callApi<WireMessage>(token, "sendPoll", {
+    ...sendFields(chatId, settings.replyTo !== undefined ? { replyTo: settings.replyTo } : {}),
+    question: poll.question,
+    options: poll.options.map(text => ({ text })),
+    // Stated even when it is Telegram's default, so the poll is what its approver was shown.
+    is_anonymous: settings.anonymous !== false,
+    allows_multiple_answers: settings.multipleAnswers === true,
+    ...(settings.correctOption !== undefined
+      ? { type: "quiz", correct_option_id: settings.correctOption }
+      : { type: "regular" }),
+    ...(settings.explanation ? { explanation: settings.explanation } : {}),
+    ...(settings.openFor !== undefined ? { open_period: settings.openFor } : {}),
+  }, fetchFn);
+}
+
+/** Closes a poll the bot sent, and returns it with its final counts. */
+export async function stopPoll(
+    token: string, chatId: string, messageId: string, fetchFn?: FetchLike): Promise<WirePoll> {
+  return callApi<WirePoll>(token, "stopPoll", { chat_id: chatId, message_id: Number(messageId) }, fetchFn);
 }
 
 /**
@@ -399,6 +452,59 @@ export function validateOptions(options: SendOptions): void {
     throw new TelegramError("BAD_REQUEST", 'format must be "plain" or "markdown".');
   }
   if (options.buttons !== undefined) validateButtons(options.buttons);
+}
+
+/**
+ * Checks a poll and returns it as it will be sent: trimmed, with only the settings that were given.
+ * Throws an error the agent can act on for a poll Telegram would refuse.
+ */
+export function validatePoll(question: string, options: string[], settings: TelegramPollSettings = {}): PollSpec {
+  const asked = typeof question === "string" ? question.trim() : "";
+  if (asked.length === 0) throw bad("A poll needs a question.");
+  if (asked.length > MAX_POLL_QUESTION_LENGTH) {
+    throw bad(`A poll's question can be at most ${MAX_POLL_QUESTION_LENGTH} characters; this one is ${asked.length}.`);
+  }
+  if (!Array.isArray(options) || options.length < MIN_POLL_OPTIONS || options.length > MAX_POLL_OPTIONS) {
+    throw bad(`A poll needs ${MIN_POLL_OPTIONS} to ${MAX_POLL_OPTIONS} options.`);
+  }
+  const answers = options.map(option => typeof option === "string" ? option.trim() : "");
+  for (const answer of answers) {
+    if (answer.length === 0 || answer.length > MAX_POLL_OPTION_LENGTH) {
+      throw bad(`Each poll option must be 1 to ${MAX_POLL_OPTION_LENGTH} characters.`);
+    }
+  }
+  if (new Set(answers).size !== answers.length) throw bad("A poll's options must differ from one another.");
+
+  const { correctOption, explanation, openFor, replyTo } = settings;
+  if (correctOption !== undefined) {
+    if (!Number.isInteger(correctOption) || correctOption < 0 || correctOption >= answers.length) {
+      throw bad(`correctOption must be the position of one of the options, from 0 to ${answers.length - 1}.`);
+    }
+    if (settings.multipleAnswers) throw bad("A quiz has one right answer, so it cannot allow several answers.");
+  }
+  if (explanation !== undefined) {
+    if (correctOption === undefined) throw bad("An explanation is for a quiz: give correctOption too.");
+    if (explanation.length > MAX_POLL_EXPLANATION_LENGTH) {
+      throw bad(`An explanation can be at most ${MAX_POLL_EXPLANATION_LENGTH} characters; this one is ${explanation.length}.`);
+    }
+  }
+  if (openFor !== undefined &&
+      (!Number.isInteger(openFor) || openFor < MIN_POLL_OPEN_SECONDS || openFor > MAX_POLL_OPEN_SECONDS)) {
+    throw bad(`openFor must be a whole number of seconds from ${MIN_POLL_OPEN_SECONDS} to ${MAX_POLL_OPEN_SECONDS}.`);
+  }
+  validateOptions(replyTo !== undefined ? { replyTo } : {});
+  return {
+    question: asked,
+    options: answers,
+    settings: {
+      ...(settings.multipleAnswers ? { multipleAnswers: true } : {}),
+      ...(settings.anonymous === false ? { anonymous: false } : {}),
+      ...(correctOption !== undefined ? { correctOption } : {}),
+      ...(explanation ? { explanation } : {}),
+      ...(openFor !== undefined ? { openFor } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
+    },
+  };
 }
 
 /** A caption is optional, unlike a message's text. */
@@ -580,6 +686,40 @@ export function messageFile(message: WireMessage)
   };
 }
 
+/** A poll as agents see one, or undefined for anything that is not a well-formed poll. */
+export function toPoll(wire: unknown): TelegramPoll | undefined {
+  const poll = wire as Partial<WirePoll> | null | undefined;
+  if (!poll || typeof poll !== "object" || typeof poll.question !== "string" || !Array.isArray(poll.options)) {
+    return undefined;
+  }
+  const options: TelegramPoll["options"] = [];
+  for (const option of poll.options) {
+    if (typeof option?.text !== "string") return undefined;
+    options.push({ text: option.text, votes: typeof option.voter_count === "number" ? option.voter_count : 0 });
+  }
+  return {
+    question: poll.question,
+    options,
+    totalVoters: typeof poll.total_voter_count === "number" ? poll.total_voter_count : 0,
+    closed: poll.is_closed === true,
+    anonymous: poll.is_anonymous !== false,
+    multipleAnswers: poll.allows_multiple_answers === true,
+    ...(typeof poll.correct_option_id === "number" ? { correctOption: poll.correct_option_id } : {}),
+  };
+}
+
+/** Telegram's id for the poll a message carries, which is what a later `poll` update names. */
+export function messagePollId(message: WireMessage): string | undefined {
+  const poll = message.poll as { id?: unknown } | undefined;
+  return typeof poll?.id === "string" ? poll.id : undefined;
+}
+
+/** The new state of a poll an update carries, if it is a well-formed one. */
+export function updatePoll(update: WireUpdate): { id: string; poll: TelegramPoll } | undefined {
+  const poll = toPoll(update.poll);
+  return poll && typeof update.poll?.id === "string" ? { id: update.poll.id, poll } : undefined;
+}
+
 function toButtons(message: WireMessage): TelegramButton[][] {
   const rows: TelegramButton[][] = [];
   for (const row of message.reply_markup?.inline_keyboard ?? []) {
@@ -600,6 +740,7 @@ export function toMessage(message: WireMessage, botId: string): TelegramMessage 
   const text = message.text ?? message.caption;
   const file = messageFile(message);
   const buttons = toButtons(message);
+  const poll = toPoll(message.poll);
   return {
     id: String(message.message_id),
     chatId: String(message.chat.id),
@@ -616,6 +757,7 @@ export function toMessage(message: WireMessage, botId: string): TelegramMessage 
       },
     } : {}),
     ...(buttons.length > 0 ? { buttons } : {}),
+    ...(poll ? { poll } : {}),
     ...(message.reply_to_message ? { replyTo: String(message.reply_to_message.message_id) } : {}),
   };
 }

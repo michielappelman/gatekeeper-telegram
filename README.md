@@ -2,8 +2,8 @@
 
 Telegram is a Cloudflare OS gatekeeper that gives the agent and gadgets access to a user's chats
 with one [Telegram bot](https://core.telegram.org/bots/api). The agent can read the messages the
-bot receives, send text, pictures, files and buttons, edit and delete the bot's own messages,
-react, and receive new messages, button presses and reactions through hooks. Everything except
+bot receives, send text, pictures, files, buttons and polls, edit and delete the bot's own
+messages, react, and receive new messages, button presses and reactions through hooks. Everything except
 reading waits for the user's approval; reads are recorded.
 
 A deployment has **one bot**, shared by everyone on it (a family, a team). Its token is the
@@ -22,6 +22,7 @@ the moment they are linked, and nothing else.
 | Read a picture or file | `getMessage(id).readFile` | No (recorded) |
 | Send text, with or without buttons | `sendMessage` | Yes, auto-approvable |
 | Send pictures and files | `sendPhoto`, `sendFile` | Yes, auto-approvable (its own rule) |
+| Send a poll or quiz, and close it | `sendPoll`, `closePoll` | Yes, auto-approvable (its own rule) |
 | Edit the bot's own messages | `edit`, `setButtons` | Yes, auto-approvable |
 | React to any message | `react` | Yes, auto-approvable |
 | Delete the bot's own messages | `delete` | Yes, always by a person |
@@ -135,6 +136,7 @@ Limits the API enforces before anything is queued:
 | File (`sendFile`), and any file read back | 10 MB |
 | Buttons | 10 rows, 8 per row, 40 in all; button text 1 to 64 characters, `data` 1 to 64 bytes |
 | `listMessages` page | 1 to 100, 50 by default |
+| Poll | Question 300 characters; 2 to 10 options of 100 characters each; quiz explanation 200 characters; `openFor` 5 to 600 seconds |
 | Reactions | Telegram's [fixed emoji set](https://core.telegram.org/bots/api#reactiontypeemoji); anything else throws at once |
 
 Errors carry a stable `code` (`TelegramError` in `src/telegram-api.ts`): `BAD_REQUEST`,
@@ -160,9 +162,12 @@ What the approver sees:
 - **Pictures and files:** filename, media type, size and SHA-256. The content is not shown, which
   is why they have their own auto-approval rule. The bytes stay in the binding's storage until the
   send is decided and are deleted then; nothing is uploaded to Telegram before approval.
+- **Polls:** the question, every option (a quiz's right answer is marked), whether votes are
+  anonymous, whether several answers are allowed, and when it closes by itself. Closing a poll
+  shows its question and the votes so far.
 - **Edits, button changes, reactions, deletes:** the message they act on and what changes.
 
-Each connection offers four auto-approval rules per chat on its Auto-approval tab:
+Each connection offers five auto-approval rules per chat on its Auto-approval tab:
 
 | Rule | Covers |
 |---|---|
@@ -170,6 +175,7 @@ Each connection offers four auto-approval rules per chat on its Auto-approval ta
 | Send Telegram pictures and files | `sendPhoto` and `sendFile` |
 | Edit Telegram messages | `edit` and `setButtons` on the bot's own messages |
 | React to Telegram messages | The bot's emoji reaction, on anyone's message |
+| Send and close Telegram polls | `sendPoll`, and `closePoll` on the bot's own polls |
 
 A one-chat binding has them for its chat. An all-chats binding has them for your own private chat
 with the bot and once per linked group, so enabling one lets agents act in that group alone.
@@ -208,6 +214,39 @@ await env.TELEGRAM_CHAT.sendMessage("Add milk to the order?", {
 - Telegram is told at once that the press arrived (the spinner on the button stops). Nothing else
   happens until the gadget acts.
 - A press may be delivered more than once; remove or replace the buttons once it is handled.
+
+## Polls
+
+`sendPoll(question, options, settings?)` sends a native Telegram
+[poll](https://core.telegram.org/bots/api#sendpoll) and returns a handle to its message, like any
+send.
+
+```js
+const sent = await env.TELEGRAM_CHAT.sendPoll("Dinner on Friday?", ["Pizza", "Pasta", "Soup"], {
+  multipleAnswers: true,   // default false
+  anonymous: false,        // default true: only totals show
+  openFor: 600,            // closes by itself after 5 to 600 seconds
+});
+
+// Later: the votes are on the message.
+const { poll } = await sent.get();
+const winner = poll.options.toSorted((a, b) => b.votes - a.votes)[0];
+
+await sent.closePoll();    // final; a closed poll cannot be opened again
+```
+
+- **Quiz.** `correctOption` (the position of the right answer, from 0) makes the poll a quiz, with
+  an optional `explanation` shown after a wrong answer. A quiz takes one answer per person.
+- **Votes.** `TelegramMessage.poll` carries the count per option and the number of voters. For a
+  poll the bot sent, the hub keeps them current from Telegram's `poll` updates and from the final
+  state `closePoll()` returns. A poll someone else posted shows as it was when its message arrived:
+  Telegram reports later states only for a bot's own polls.
+- **Who voted for what** is not available, also for a poll that is not anonymous: the webhook does
+  not ask Telegram for `poll_answer`, and no hook is called when someone votes. A gadget reads the
+  message when it needs the result.
+- **While it waits for approval** a poll reads as a message with no votes, and a queued closing
+  already shows the poll as closed.
+- A poll's question and options cannot be changed once it is sent, so `edit()` refuses a poll.
 
 ## Hooks
 
@@ -343,8 +382,8 @@ The bypass exposes nothing by itself: a request without Telegram's secret header
 anything is read. The connect page (`<BASE_URL>/connect/...`) stays behind Access like the rest of
 Cloudflare OS.
 
-The webhook asks Telegram for `message`, `channel_post`, `callback_query` and `message_reaction`
-updates. When that list changes (`ALLOWED_UPDATES` and `WEBHOOK_VERSION` in
+The webhook asks Telegram for `message`, `channel_post`, `callback_query`, `message_reaction` and
+`poll` updates. When that list changes (`ALLOWED_UPDATES` and `WEBHOOK_VERSION` in
 `src/telegram-api.ts`), the hub registers the webhook again the next time the bot is used, or at
 its daily check.
 
@@ -374,8 +413,8 @@ contributors and agents are in [AGENTS.md](AGENTS.md).
   administrator.
 - **10 MB.** Sends and reads are capped at 10 MB, below Telegram's own limits, so a file fits in
   the binding's storage while it waits for approval.
-- **Not supported:** polls, albums, voice and video messages as such (send them as files), and
-  editing a message that is still waiting for approval.
+- **Not supported:** albums, voice and video messages as such (send them as files), editing a
+  message that is still waiting for approval, and seeing who voted for what in a poll.
 - **Deleting is time-limited.** Telegram lets a bot delete its own messages for 48 hours.
 - **One bot per deployment.** Everyone shares it; a second bot needs a second deployment of the
   Worker.

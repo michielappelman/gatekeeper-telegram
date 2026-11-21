@@ -351,3 +351,69 @@ describe("a message handle", () => {
     await expect(session.getMessage("7").edit("")).rejects.toThrow("needs some text");
   });
 });
+
+describe("polls", () => {
+  const POLL: TelegramMessage = {
+    id: "9", chatId: "5", sentAt: "2030-01-01T00:00:00.000Z", fromBot: true, attachment: "poll",
+    poll: {
+      question: "Pizza or pasta?", options: [{ text: "Pizza", votes: 2 }, { text: "Pasta", votes: 1 }],
+      totalVoters: 3, closed: false, anonymous: true, multipleAnswers: false,
+    },
+  };
+
+  it("queue a poll as it was asked for, and show it with no votes while it waits", async () => {
+    const { session, queue } = chatWith();
+    const handle = await session.sendPoll(" Pizza or pasta? ", ["Pizza", "Pasta"], { anonymous: false, openFor: 60 });
+    expect(queue.mock.calls[0][0]).toEqual({
+      type: "poll", chatId: "5",
+      poll: { question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: { anonymous: false, openFor: 60 } },
+    });
+    expect(await handle.get()).toMatchObject({
+      id: "pending-1", fromBot: true, attachment: "poll",
+      poll: { question: "Pizza or pasta?", totalVoters: 0, closed: false, anonymous: false },
+    });
+    expect((await session.listMessages()).messages[0].id).toBe("pending-1");
+    // Not sent yet, so there is nothing to close.
+    await expect(handle.closePoll()).rejects.toThrow("has not been sent yet");
+  });
+
+  it("refuse a poll Telegram would refuse, or one for a chat that isn't linked, before queueing", async () => {
+    const { session, queue } = chatWith();
+    await expect(session.sendPoll("", ["a", "b"])).rejects.toThrow("needs a question");
+    await expect(session.sendPoll("q", ["a"])).rejects.toThrow("2 to 10 options");
+    await expect(session.sendPoll("q", ["a", "b"], { correctOption: 5 })).rejects.toThrow("correctOption");
+    expect(queue).not.toHaveBeenCalled();
+    const unlinked = chatWith({ linked: false });
+    await expect(unlinked.session.sendPoll("q", ["a", "b"])).rejects.toThrow("isn't linked");
+    expect(unlinked.queue).not.toHaveBeenCalled();
+  });
+
+  it("read a kept poll with its votes, reporting the chat", async () => {
+    const { session, observations } = chatWith({ kept: [POLL] });
+    expect((await session.getMessage("9").get()).poll?.options).toEqual([
+      { text: "Pizza", votes: 2 }, { text: "Pasta", votes: 1 },
+    ]);
+    expect(observations.at(-1)?.subresources).toEqual(["chat/5"]);
+  });
+
+  it("queue closing the bot's own open poll once, and show it closed at once", async () => {
+    const { session, queue } = chatWith({ kept: [POLL] });
+    const handle = session.getMessage("9");
+    await handle.closePoll();
+    expect(queue.mock.calls[0][0]).toEqual({ type: "closePoll", chatId: "5", messageId: "9" });
+    expect((await handle.get()).poll?.closed).toBe(true);
+    await expect(handle.closePoll()).rejects.toThrow("already closed");
+    expect(queue).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuse closing what is not the bot's own open poll, and editing a poll", async () => {
+    const theirs = { ...POLL, id: "10", fromBot: false };
+    const closed = { ...POLL, id: "11", poll: { ...POLL.poll!, closed: true } };
+    const { session, queue } = chatWith({ kept: [POLL, theirs, closed, OWN] });
+    await expect(session.getMessage("10").closePoll()).rejects.toThrow("Only the bot's own");
+    await expect(session.getMessage("11").closePoll()).rejects.toThrow("already closed");
+    await expect(session.getMessage(OWN.id).closePoll()).rejects.toThrow("carries no poll");
+    await expect(session.getMessage("9").edit("Pizza or soup?")).rejects.toThrow("cannot be changed");
+    expect(queue).not.toHaveBeenCalled();
+  });
+});

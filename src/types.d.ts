@@ -74,6 +74,15 @@ export interface TelegramChat extends RpcTarget {
   ): Promise<TelegramMessageHandle>;
 
   /**
+   * Sends a poll to the chat as the bot, and returns the message it becomes. People vote in
+   * Telegram; `TelegramMessage.poll` on that message then shows the votes per option.
+   *
+   * @param question The question, at most 300 characters.
+   * @param options The answers to choose from: 2 to 10, each at most 100 characters.
+   */
+  sendPoll(question: string, options: string[], settings?: TelegramPollSettings): Promise<TelegramMessageHandle>;
+
+  /**
    * A message in this chat, by the `id` a listing, a received message, a button press or
    * `TelegramMessageHandle.get()` gave. Its methods throw if the chat no longer keeps the message.
    */
@@ -119,6 +128,13 @@ export interface TelegramMessageHandle extends RpcTarget {
    * Throws for anyone else's message, and for a message that has not been sent yet.
    */
   delete(): Promise<void>;
+
+  /**
+   * Closes a poll the bot sent, so nobody can vote or change their vote any more; the votes stay
+   * visible. A closed poll cannot be opened again. Throws for a message that is not one of the
+   * bot's own polls, for a poll that is already closed, and for one that has not been sent yet.
+   */
+  closePoll(): Promise<void>;
 
   /**
    * Sets the bot's reaction to the message, replacing any it had; `null` removes it. Telegram
@@ -191,6 +207,49 @@ export interface TelegramSendOptions {
    * enabled that hook. Sending a `data` button with no hook listening throws.
    */
   buttons?: TelegramButton[][];
+}
+
+/** How a poll behaves. */
+export interface TelegramPollSettings {
+  /** Let a person pick several answers. Default false. Not for a quiz. */
+  multipleAnswers?: boolean;
+  /**
+   * Hide who voted for what. Default true, as in Telegram: only the totals show. With `false`,
+   * people in the chat can see each other's votes.
+   */
+  anonymous?: boolean;
+  /**
+   * Makes the poll a quiz: the position in `options` (0 for the first) of the one right answer,
+   * which Telegram reveals to each person once they have answered.
+   */
+  correctOption?: number;
+  /** For a quiz: shown to a person who picked a wrong answer, at most 200 characters. */
+  explanation?: string;
+  /** Close the poll by itself this many seconds after it is sent, from 5 to 600. */
+  openFor?: number;
+  /** The `id` of a message in this chat to reply to. */
+  replyTo?: string;
+}
+
+/** A poll a message carries. */
+export interface TelegramPoll {
+  question: string;
+  /**
+   * The answers, in order, each with the number of people who chose it. For a poll the bot sent,
+   * the counts follow the voting; for anyone else's poll they are as they were when the message
+   * arrived.
+   */
+  options: { text: string; votes: number }[];
+  /** How many people voted. */
+  totalVoters: number;
+  /** True once nobody can vote any more. */
+  closed: boolean;
+  /** True when only totals are visible, not who voted for what. */
+  anonymous: boolean;
+  /** True when a person may pick several answers. */
+  multipleAnswers: boolean;
+  /** For a quiz the bot sent: the position in `options` of the right answer. */
+  correctOption?: number;
 }
 
 /**
@@ -316,6 +375,8 @@ export interface TelegramMessage {
   };
   /** The buttons under one of the bot's messages. */
   buttons?: TelegramButton[][];
+  /** Present when the attachment is a poll. */
+  poll?: TelegramPoll;
   /** The `id` of the message this one replies to. */
   replyTo?: string;
 }

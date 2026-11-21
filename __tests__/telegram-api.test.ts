@@ -11,14 +11,19 @@ import {
   messageFile,
   sendMedia,
   sendMessage,
+  sendPoll,
   setReaction,
   setWebhook,
+  stopPoll,
   TelegramError,
   toChatInfo,
   toMessage,
+  toPoll,
   updateMessage,
+  updatePoll,
   updatePress,
   updateReaction,
+  validatePoll,
   validateSend,
   type WireMessage,
 } from "../src/telegram-api";
@@ -120,7 +125,7 @@ describe("calls", () => {
     expect(captured[0].body).toEqual({
       url: "https://os.example.com/gatekeeper/telegram/webhook/x",
       secret_token: "s3cret",
-      allowed_updates: ["message", "channel_post", "callback_query", "message_reaction"],
+      allowed_updates: ["message", "channel_post", "callback_query", "message_reaction", "poll"],
     });
   });
 
@@ -363,5 +368,94 @@ describe("button presses", () => {
     expect(updatePress({ update_id: 1 })).toBeUndefined();
     expect(updatePress({ update_id: 1, callback_query: { ...press.callback_query, data: undefined } })).toBeUndefined();
     expect(updatePress({ update_id: 1, callback_query: { ...press.callback_query, message: undefined } })).toBeUndefined();
+  });
+});
+
+describe("polls", () => {
+  const MESSAGE = { message_id: 1, date: 0, chat: { id: 5, type: "private" } };
+
+  it("sendPoll states how the poll behaves, defaults included", async () => {
+    const captured: Captured[] = [];
+    const fetchFn = fakeFetch(200, { ok: true, result: MESSAGE }, captured);
+    await sendPoll(TOKEN, "-100", validatePoll("Pizza or pasta?", ["Pizza", "Pasta"]), fetchFn);
+    await sendPoll(TOKEN, "-100", validatePoll("2 + 2?", ["3", "4"], {
+      correctOption: 1, explanation: "Count again.", anonymous: false, openFor: 60, replyTo: "9",
+    }), fetchFn);
+    await sendPoll(TOKEN, "-100", validatePoll("Toppings?", ["Ham", "Olives"], { multipleAnswers: true }), fetchFn);
+    expect(captured[0].url).toContain("/sendPoll");
+    expect(captured[0].body).toEqual({
+      chat_id: "-100", question: "Pizza or pasta?", options: [{ text: "Pizza" }, { text: "Pasta" }],
+      is_anonymous: true, allows_multiple_answers: false, type: "regular",
+    });
+    expect(captured[1].body).toEqual({
+      chat_id: "-100", question: "2 + 2?", options: [{ text: "3" }, { text: "4" }],
+      is_anonymous: false, allows_multiple_answers: false, type: "quiz", correct_option_id: 1,
+      explanation: "Count again.", open_period: 60,
+      reply_parameters: { message_id: 9, allow_sending_without_reply: true },
+    });
+    expect(captured[2].body).toMatchObject({ allows_multiple_answers: true, type: "regular" });
+  });
+
+  it("stopPoll names the message and returns the final poll", async () => {
+    const captured: Captured[] = [];
+    const final = { id: "p", question: "q", options: [{ text: "a", voter_count: 2 }], total_voter_count: 2, is_closed: true };
+    expect(await stopPoll(TOKEN, "-100", "900", fakeFetch(200, { ok: true, result: final }, captured))).toEqual(final);
+    expect(captured[0].body).toEqual({ chat_id: "-100", message_id: 900 });
+  });
+
+  it("validatePoll trims, and keeps only the settings that were given", () => {
+    expect(validatePoll("  Pizza or pasta? ", [" Pizza", "Pasta "])).toEqual({
+      question: "Pizza or pasta?", options: ["Pizza", "Pasta"], settings: {},
+    });
+    expect(validatePoll("q", ["a", "b"], { anonymous: true, multipleAnswers: false }).settings).toEqual({});
+    expect(validatePoll("q", ["a", "b"], { anonymous: false, multipleAnswers: true, openFor: 5 }).settings)
+      .toEqual({ anonymous: false, multipleAnswers: true, openFor: 5 });
+    expect(validatePoll("q", Array.from({ length: 10 }, (_, i) => `o${i}`)).options).toHaveLength(10);
+  });
+
+  it.each([
+    ["no question", " ", ["a", "b"], {}],
+    ["a question over 300 characters", "q".repeat(301), ["a", "b"], {}],
+    ["one option", "q", ["a"], {}],
+    ["eleven options", "q", Array.from({ length: 11 }, (_, i) => `o${i}`), {}],
+    ["an empty option", "q", ["a", " "], {}],
+    ["an option over 100 characters", "q", ["a", "b".repeat(101)], {}],
+    ["two options that are the same", "q", ["a", "a "], {}],
+    ["a right answer that is not an option", "q", ["a", "b"], { correctOption: 2 }],
+    ["a right answer that is not a whole number", "q", ["a", "b"], { correctOption: 0.5 }],
+    ["a quiz with several answers", "q", ["a", "b"], { correctOption: 0, multipleAnswers: true }],
+    ["an explanation without a quiz", "q", ["a", "b"], { explanation: "why" }],
+    ["an explanation over 200 characters", "q", ["a", "b"], { correctOption: 0, explanation: "e".repeat(201) }],
+    ["a poll open for 4 seconds", "q", ["a", "b"], { openFor: 4 }],
+    ["a poll open for 601 seconds", "q", ["a", "b"], { openFor: 601 }],
+    ["a reply to something that is not a message", "q", ["a", "b"], { replyTo: "pending-1" }],
+  ])("validatePoll refuses %s", (_name, question, options, settings) => {
+    expect(() => validatePoll(question, options, settings)).toThrow(TelegramError);
+  });
+
+  it("toPoll reads a poll, with Telegram's defaults for what is left out", () => {
+    expect(toPoll({
+      id: "p", question: "q", options: [{ text: "a", voter_count: 2 }, { text: "b", voter_count: 0 }],
+      total_voter_count: 2, is_closed: true, is_anonymous: false, allows_multiple_answers: true, correct_option_id: 0,
+    })).toEqual({
+      question: "q", options: [{ text: "a", votes: 2 }, { text: "b", votes: 0 }], totalVoters: 2,
+      closed: true, anonymous: false, multipleAnswers: true, correctOption: 0,
+    });
+    expect(toPoll({ question: "q", options: [{ text: "a" }] })).toEqual({
+      question: "q", options: [{ text: "a", votes: 0 }], totalVoters: 0, closed: false, anonymous: true, multipleAnswers: false,
+    });
+    for (const malformed of [undefined, null, "poll", {}, { question: "q" }, { question: "q", options: [{}] }]) {
+      expect(toPoll(malformed)).toBeUndefined();
+    }
+  });
+
+  it("a message carries its poll, and an update a poll's new state", () => {
+    const poll = { id: "p", question: "q", options: [{ text: "a", voter_count: 1 }], total_voter_count: 1 };
+    const message = toMessage({ ...MESSAGE, poll } as WireMessage, "42");
+    expect(message).toMatchObject({ attachment: "poll", poll: { question: "q", totalVoters: 1 } });
+    expect(toMessage(MESSAGE as WireMessage, "42").poll).toBeUndefined();
+    expect(updatePoll({ update_id: 1, poll })).toEqual({ id: "p", poll: message.poll });
+    expect(updatePoll({ update_id: 1 })).toBeUndefined();
+    expect(updatePoll({ update_id: 1, poll: { ...poll, id: 7 } as never })).toBeUndefined();
   });
 });

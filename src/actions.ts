@@ -6,7 +6,7 @@
 
 import { buildDescription } from "@gadgets/gatekeeper-kit/action-description";
 import type { ActionDescription, ActionKind } from "@gadgets/workshop-shared/gatekeeper";
-import type { SendOptions } from "./telegram-api";
+import type { PollSpec, SendOptions } from "./telegram-api";
 import type { TelegramButton, TelegramChatInfo, TelegramMessage } from "./types";
 
 /** A file kept until its send is approved: what it is, and how many chunks hold its bytes. */
@@ -29,6 +29,8 @@ export type PendingAction = { chatId: string; submittedAt: number } & (
   | { type: "buttons"; messageId: string; buttons: TelegramButton[][] }
   | { type: "delete"; messageId: string }
   | { type: "react"; messageId: string; emoji: string | null }
+  | { type: "poll"; poll: PollSpec }
+  | { type: "closePoll"; messageId: string }
 );
 
 /** `PendingAction` without what the binding fills in when it queues one. */
@@ -46,13 +48,16 @@ export type NewAction = PendingAction extends infer A
  * the bot told people, a reaction is one emoji. `update-message` covered both for a day; it kept
  * the edits, so a rule someone enabled then covers less than it did, never more.
  */
-export type RuleFamily = "send-message" | "send-media" | "update-message" | "react-message";
+export type RuleFamily = "send-message" | "send-media" | "update-message" | "react-message" | "send-poll";
 
 const FAMILY_LABEL: Record<RuleFamily, string> = {
   "send-message": "Send Telegram messages",
   "send-media": "Send Telegram pictures and files",
   "update-message": "Edit Telegram messages",
   "react-message": "React to Telegram messages",
+  // Its own rule, added with polls: an existing rule never starts covering something new. Closing
+  // a poll goes with sending one, being the end of the same thing.
+  "send-poll": "Send and close Telegram polls",
 };
 
 /** Families that act on messages already in a chat, rather than sending to it. */
@@ -98,6 +103,8 @@ export function familyOf(action: NewAction): RuleFamily | undefined {
     case "edit":
     case "buttons": return "update-message";
     case "react": return "react-message";
+    case "poll":
+    case "closePoll": return "send-poll";
     // Opt-out rule 1 of the write-gatekeeper skill: it deletes content.
     case "delete": return undefined;
   }
@@ -226,6 +233,44 @@ export function describeAction(action: NewAction, context: Context): ActionDescr
       };
     }
 
+    case "poll": {
+      const { question, options, settings } = action.poll;
+      const quiz = settings.correctOption !== undefined;
+      const builder = buildDescription(
+        `Send this ${quiz ? "quiz" : "poll"} to ${chatTitle} as @${botUsername}. People there can vote on it.`)
+        .inline("Chat", chatTitle)
+        .verbatim("Question", question)
+        .list("Options", options.map((option, index) =>
+          index === settings.correctOption ? `${option} (the right answer)` : option))
+        .inline("Votes", settings.anonymous === false
+          ? "Everyone in the chat can see who voted for what"
+          : "Anonymous: only the totals show")
+        .inline("Answers", settings.multipleAnswers ? "Several per person" : "One per person");
+      if (settings.explanation) builder.verbatim("Shown after a wrong answer", settings.explanation);
+      if (settings.openFor !== undefined) builder.inline("Closes by itself after", `${settings.openFor} seconds`);
+      if (settings.replyTo !== undefined) builder.inline("In reply to", settings.replyTo);
+      return {
+        title: `Send a ${quiz ? "quiz" : "poll"} to ${chatTitle} on Telegram`,
+        ...builder.finish(), implementsRevert: false, ...policy(kind),
+      };
+    }
+
+    case "closePoll": {
+      const builder = buildDescription(
+        `Close one of @${botUsername}'s polls in ${chatTitle}. Nobody can vote or change their vote ` +
+        "afterwards, and a closed poll cannot be opened again.")
+        .inline("Chat", chatTitle)
+        .inline("Message", action.messageId);
+      if (target?.poll) {
+        builder.verbatim("Question", target.poll.question)
+          .inline("Votes so far", String(target.poll.totalVoters));
+      }
+      return {
+        title: `Close a Telegram poll in ${chatTitle}`,
+        ...builder.finish(), implementsRevert: false, ...policy(kind),
+      };
+    }
+
     case "react": {
       const builder = buildDescription(action.emoji === null
         ? `Remove @${botUsername}'s reaction from a message in ${chatTitle}.`
@@ -255,13 +300,32 @@ export function pendingActionId(messageId: string): number | undefined {
 
 /** A queued send as the message it will be, or `undefined` for an action that sends nothing. */
 export function pendingMessage(actionId: number, action: PendingAction): TelegramMessage | undefined {
-  if (action.type !== undefined && action.type !== "text" && action.type !== "media") return undefined;
+  if (action.type !== undefined && action.type !== "text" && action.type !== "media" && action.type !== "poll") {
+    return undefined;
+  }
   const base = {
     id: pendingId(actionId),
     chatId: action.chatId,
     sentAt: new Date(action.submittedAt).toISOString(),
     fromBot: true,
   };
+  if (action.type === "poll") {
+    const { question, options, settings } = action.poll;
+    return {
+      ...base,
+      attachment: "poll",
+      poll: {
+        question,
+        options: options.map(text => ({ text, votes: 0 })),
+        totalVoters: 0,
+        closed: false,
+        anonymous: settings.anonymous !== false,
+        multipleAnswers: settings.multipleAnswers === true,
+        ...(settings.correctOption !== undefined ? { correctOption: settings.correctOption } : {}),
+      },
+      ...(settings.replyTo !== undefined ? { replyTo: settings.replyTo } : {}),
+    };
+  }
   const tail = {
     ...(action.options.buttons?.length ? { buttons: action.options.buttons } : {}),
     ...(action.options.replyTo !== undefined ? { replyTo: action.options.replyTo } : {}),
@@ -280,13 +344,21 @@ export function pendingMessage(actionId: number, action: PendingAction): Telegra
 
 /**
  * `messages` as they will be once the queued edits, button changes and deletions of their chat are
- * carried out, oldest action first. Reactions are not part of a message, so they change nothing.
+ * carried out, oldest action first: a queued closing shows the poll as closed. Reactions are not
+ * part of a message, so they change nothing.
  */
 export function withPendingChanges(messages: TelegramMessage[], pending: PendingAction[]): TelegramMessage[] {
   let result = messages;
   for (const action of pending) {
     if (action.type === "delete") {
       result = result.filter(message => message.id !== action.messageId || message.chatId !== action.chatId);
+      continue;
+    }
+    if (action.type === "closePoll") {
+      result = result.map(message =>
+        message.id === action.messageId && message.chatId === action.chatId && message.poll
+          ? { ...message, poll: { ...message.poll, closed: true } }
+          : message);
       continue;
     }
     if (action.type !== "edit" && action.type !== "buttons") continue;
