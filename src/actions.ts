@@ -7,7 +7,7 @@
 import { buildDescription } from "@gadgets/gatekeeper-kit/action-description";
 import type { ActionDescription, ActionKind } from "@gadgets/workshop-shared/gatekeeper";
 import type { LocationSpec, PollSpec, SendOptions } from "./telegram-api";
-import type { TelegramActivity, TelegramButton, TelegramChatInfo, TelegramMessage } from "./types";
+import type { TelegramButton, TelegramChatInfo, TelegramMessage } from "./types";
 
 /** A file kept until its send is approved: what it is, and how many chunks hold its bytes. */
 export type StoredFile = {
@@ -32,14 +32,7 @@ export type PendingAction = { chatId: string; submittedAt: number } & (
   | { type: "poll"; poll: PollSpec }
   | { type: "closePoll"; messageId: string }
   | { type: "location"; location: LocationSpec }
-  | { type: "activity"; activity: TelegramActivity }
 );
-
-/**
- * How long after it was asked for "typing…" is still worth showing. Approved later than this, it
- * is not sent: the moment it was for has passed.
- */
-export const ACTIVITY_FRESH_MS = 15_000;
 
 /** `PendingAction` without what the binding fills in when it queues one. */
 export type NewAction = PendingAction extends infer A
@@ -57,8 +50,7 @@ export type NewAction = PendingAction extends infer A
  * the edits, so a rule someone enabled then covers less than it did, never more.
  */
 export type RuleFamily =
-  | "send-message" | "send-media" | "update-message" | "react-message" | "send-poll"
-  | "send-location" | "show-activity";
+  | "send-message" | "send-media" | "update-message" | "react-message" | "send-poll" | "send-location";
 
 const FAMILY_LABEL: Record<RuleFamily, string> = {
   "send-message": "Send Telegram messages",
@@ -70,13 +62,10 @@ const FAMILY_LABEL: Record<RuleFamily, string> = {
   "send-poll": "Send and close Telegram polls",
   // Where something is: content of its own kind, so a rule of its own.
   "send-location": "Send Telegram locations",
-  // "typing…": no content at all, and useless unless it shows at once, so it is only worth
-  // anything with this rule enabled.
-  "show-activity": "Show the bot typing",
 };
 
-/** Families that act in a chat, rather than sending something to it. */
-const IN_CHAT = new Set<RuleFamily>(["update-message", "react-message", "show-activity"]);
+/** Families that act on messages already in a chat, rather than sending to it. */
+const IN_CHAT = new Set<RuleFamily>(["update-message", "react-message"]);
 
 export const RULE_FAMILIES = Object.keys(FAMILY_LABEL) as RuleFamily[];
 
@@ -121,7 +110,6 @@ export function familyOf(action: NewAction): RuleFamily | undefined {
     case "poll":
     case "closePoll": return "send-poll";
     case "location": return "send-location";
-    case "activity": return "show-activity";
     // Opt-out rule 1 of the write-gatekeeper skill: it deletes content.
     case "delete": return undefined;
   }
@@ -284,19 +272,6 @@ export function describeAction(action: NewAction, context: Context): ActionDescr
       if (options.replyTo !== undefined) builder.inline("In reply to", options.replyTo);
       return {
         title: `Send a ${place ? "place" : "location"} to ${chatTitle} on Telegram`,
-        ...builder.finish(), implementsRevert: false, ...policy(kind),
-      };
-    }
-
-    case "activity": {
-      const builder = buildDescription(
-        `Show ${chatTitle} that @${botUsername} is busy ("${action.activity}") for a few seconds. ` +
-        `Nothing is sent. Approved more than ${ACTIVITY_FRESH_MS / 1000} seconds after it was asked ` +
-        "for, it is skipped: enable this rule to have it show when it matters.")
-        .inline("Chat", chatTitle)
-        .inline("Shows", action.activity);
-      return {
-        title: `Show the bot busy in ${chatTitle} on Telegram`,
         ...builder.finish(), implementsRevert: false, ...policy(kind),
       };
     }

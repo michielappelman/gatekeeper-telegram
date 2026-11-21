@@ -93,8 +93,8 @@ export interface TelegramChat extends RpcTarget {
 
   /**
    * Shows the chat that the bot is busy ("typing…") for about five seconds, or until the bot's
-   * next message arrives. Call it again while a long task runs. It is a courtesy and may show
-   * late or not at all: never rely on it having been seen.
+   * next message arrives. Call it again while a long task runs. It is a courtesy: never rely on
+   * it having been seen.
    *
    * @param activity What the bot is doing. Default "typing".
    */

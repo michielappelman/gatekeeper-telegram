@@ -32,12 +32,9 @@ describe("rules", () => {
 
   it("give pictures and files, edits, and reactions tags of their own", () => {
     expect(RULE_FAMILIES).toEqual([
-      "send-message", "send-media", "update-message", "react-message", "send-poll", "send-location", "show-activity",
+      "send-message", "send-media", "update-message", "react-message", "send-poll", "send-location",
     ]);
     expect(chatKind("send-location")).toEqual({ tag: "send-location", label: "Send Telegram locations" });
-    expect(selfKind("show-activity").label).toBe("Show the bot typing in your own chat");
-    expect(groupKind("show-activity", { id: "-100", title: "Family" }))
-      .toEqual({ tag: "show-activity:chat:-100", label: "Show the bot typing in Family" });
     expect(chatKind("send-poll")).toEqual({ tag: "send-poll", label: "Send and close Telegram polls" });
     expect(groupKind("send-poll", { id: "-100", title: "Family" }))
       .toEqual({ tag: "send-poll:chat:-100", label: "Send and close Telegram polls to Family" });
@@ -66,7 +63,6 @@ describe("rules", () => {
     expect(family({ type: "poll", poll: { question: "q", options: ["a", "b"], settings: {} } })).toBe("send-poll");
     expect(family({ type: "closePoll", messageId: "7" })).toBe("send-poll");
     expect(family({ type: "location", location: { latitude: 1, longitude: 2, options: {} } })).toBe("send-location");
-    expect(family({ type: "activity", activity: "typing" })).toBe("show-activity");
   });
 });
 
@@ -270,7 +266,7 @@ describe("polls", () => {
   });
 });
 
-describe("locations and activity", () => {
+describe("locations", () => {
   const AMSTERDAM = { latitude: 52.3676, longitude: 4.9041 };
 
   it("show the approver a bare location by its coordinates", () => {
@@ -295,7 +291,7 @@ describe("locations and activity", () => {
     }
   });
 
-  it("read a location as a message while it waits, and activity as nothing", () => {
+  it("read a location as a message while it waits", () => {
     expect(pendingMessage(3, {
       type: "location", chatId: "5", submittedAt: 0,
       location: { ...AMSTERDAM, options: { name: "Bakery De Zon", address: "Dam 1" } },
@@ -303,14 +299,5 @@ describe("locations and activity", () => {
       id: "pending-3", chatId: "5", sentAt: "1970-01-01T00:00:00.000Z", fromBot: true, attachment: "location",
       location: { ...AMSTERDAM, name: "Bakery De Zon", address: "Dam 1" },
     });
-    expect(pendingMessage(4, { type: "activity", chatId: "5", activity: "typing", submittedAt: 0 })).toBeUndefined();
-  });
-
-  it("tell the approver that late activity is skipped", () => {
-    const description = describeAction(
-      { type: "activity", chatId: "-100", activity: "typing" }, { ...CONTEXT, kind: chatKind("show-activity") });
-    expect(description.title).toBe("Show the bot busy in Family on Telegram");
-    expect(description).toMatchObject({ autoApprovable: true, actionKind: { tag: "show-activity" } });
-    expect(JSON.stringify(description)).toContain("it is skipped");
   });
 });

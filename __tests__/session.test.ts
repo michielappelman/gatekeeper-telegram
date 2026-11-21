@@ -42,6 +42,7 @@ function fakeBinding(options: {
   });
   const kept = options.kept ?? [3, 2, 1].map(stored);
   const readFile = vi.fn(async () => ({ content: new Uint8Array([1, 2, 3]).buffer, filename: "a.jpg", mediaType: "image/jpeg" }));
+  const showActivity = vi.fn(async (_accountId: string, _chatId: string, _activity: string) => {});
   const binding = {
     props: { accountId: ANN, ...(options.chatId ? { chatId: options.chatId } : {}) },
     hub: {
@@ -56,6 +57,7 @@ function fakeBinding(options: {
       getMessage: async (_accountId: string, _chatId: string, id: string) =>
         kept.find(message => message.id === id) ?? null,
       readFile,
+      showActivity,
       listensForPresses: async () => options.listening !== false,
     },
     queue,
@@ -63,7 +65,7 @@ function fakeBinding(options: {
     sentMessageId: (actionId: number) => options.sent?.[actionId],
     hookController: () => ({}),
   };
-  return { binding: binding as never, queue, queued, uploads, readFile };
+  return { binding: binding as never, queue, queued, uploads, readFile, showActivity };
 }
 
 const chatSession = (queue: unknown, options: Parameters<typeof fakeBinding>[0] = { chatId: "5" }) =>
@@ -444,20 +446,19 @@ describe("locations, activity and subscriptions", () => {
     expect(queue).not.toHaveBeenCalled();
   });
 
-  it("queue activity, typing unless told otherwise, and add no message to the chat", async () => {
-    const { session, queue } = chatWith();
+  it("show activity at once, typing unless told otherwise, with nothing queued or recorded", async () => {
+    const { session, queue, observations, showActivity } = chatWith();
     await session.showActivity();
     await session.showActivity("upload_photo");
-    expect(queue.mock.calls.map(call => call[0])).toEqual([
-      { type: "activity", chatId: "5", activity: "typing" },
-      { type: "activity", chatId: "5", activity: "upload_photo" },
-    ]);
-    expect((await session.listMessages()).messages.map(m => m.id)).not.toContain("pending-1");
+    expect(showActivity.mock.calls).toEqual([[ANN, "5", "typing"], [ANN, "5", "upload_photo"]]);
+    expect(queue).not.toHaveBeenCalled();
+    expect(observations).toEqual([]);
     // RPC validation turns an unknown activity away before the session sees it.
     expect(() => session.showActivity("dancing" as never)).toThrow();
-    expect(queue).toHaveBeenCalledTimes(2);
     const unlinked = chatWith({ linked: false });
     await expect(unlinked.session.showActivity()).rejects.toThrow("isn't linked");
+    expect(unlinked.showActivity).not.toHaveBeenCalled();
+    expect(showActivity).toHaveBeenCalledTimes(2);
   });
 
   it("bind a hook for addressed messages only when asked, and refuse any other filter", async () => {

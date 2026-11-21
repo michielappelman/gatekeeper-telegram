@@ -21,7 +21,6 @@ import type {
 import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
 import { createLogger } from "@gadgets/observability/logger";
 import {
-  ACTIVITY_FRESH_MS,
   chatKind,
   deleteBlob,
   describeAction,
@@ -558,12 +557,6 @@ export class TelegramGatekeeperImpl extends DurableObject<Env, TelegramGatekeepe
           this.#rememberSent(actionId, sent.id);
           break;
         }
-        case "activity":
-          // Shown only while it is still about now: "typing…" long after the fact says nothing.
-          if (Date.now() - action.submittedAt <= ACTIVITY_FRESH_MS) {
-            await hubStub.showActivity(accountId, chatId, action.activity);
-          }
-          break;
         case "react":
           await hubStub.react(accountId, chatId, action.messageId, action.emoji);
           break;
@@ -837,11 +830,15 @@ export class TelegramChatSessionImpl extends RpcTarget implements TelegramChat {
     return this.#handle(pendingId(actionId));
   }
 
+  /**
+   * The one thing sent without approval, by the deployment owner's decision: "typing…" carries no
+   * content, lasts seconds, and means nothing unless it shows at once. It returns nothing, so
+   * there is no observation to record either.
+   */
   async showActivity(activity?: TelegramActivity): Promise<void> {
     const shown = validateActivity(activity);
-    const chat = await this.#chat();
-    await this.#binding.queue(
-      { type: "activity", chatId: this.#chatId, activity: shown }, chat.title, this.#approvalQueue);
+    await this.#chat();
+    await this.#binding.hub.showActivity(this.#binding.props.accountId, this.#chatId, shown);
   }
 
   getMessage(messageId: string): TelegramMessageHandle {

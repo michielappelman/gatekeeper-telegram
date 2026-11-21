@@ -4,7 +4,8 @@ Telegram is a Cloudflare OS gatekeeper that gives the agent and gadgets access t
 with one [Telegram bot](https://core.telegram.org/bots/api). The agent can read the messages the
 bot receives, send text, pictures, files, buttons and polls, edit and delete the bot's own
 messages, react, and receive new messages, button presses and reactions through hooks. Everything except
-reading waits for the user's approval; reads are recorded.
+reading waits for the user's approval; reads are recorded. The one exception is the "typing…"
+indicator, which shows at once.
 
 A deployment has **one bot**, shared by everyone on it (a family, a team). Its token is the
 Worker's only secret. Each person connects their own Telegram to that bot from Connectors, and then
@@ -24,7 +25,7 @@ the moment they are linked, and nothing else.
 | Send pictures and files | `sendPhoto`, `sendFile` | Yes, auto-approvable (its own rule) |
 | Send a poll or quiz, and close it | `sendPoll`, `closePoll` | Yes, auto-approvable (its own rule) |
 | Send a location or a place | `sendLocation` | Yes, auto-approvable (its own rule) |
-| Show the bot typing | `showActivity` | Yes, auto-approvable (its own rule; skipped when approved late) |
+| Show the bot typing | `showActivity` | No, and not recorded |
 | Edit the bot's own messages | `edit`, `setButtons` | Yes, auto-approvable |
 | React to any message | `react` | Yes, auto-approvable |
 | Delete the bot's own messages | `delete` | Yes, always by a person |
@@ -171,7 +172,7 @@ What the approver sees:
   shows its question and the votes so far.
 - **Edits, button changes, reactions, deletes:** the message they act on and what changes.
 
-Each connection offers seven auto-approval rules per chat on its Auto-approval tab:
+Each connection offers six auto-approval rules per chat on its Auto-approval tab:
 
 | Rule | Covers |
 |---|---|
@@ -181,7 +182,6 @@ Each connection offers seven auto-approval rules per chat on its Auto-approval t
 | React to Telegram messages | The bot's emoji reaction, on anyone's message |
 | Send and close Telegram polls | `sendPoll`, and `closePoll` on the bot's own polls |
 | Send Telegram locations | `sendLocation`, bare points and named places |
-| Show the bot typing | `showActivity` |
 
 A one-chat binding has them for its chat. An all-chats binding has them for your own private chat
 with the bot and once per linked group, so enabling one lets agents act in that group alone.
@@ -274,10 +274,10 @@ await env.TELEGRAM_CHAT.showActivity();
   whoever sent it. A live location shows where it was when the message arrived; its later moves
   are not followed.
 - A location has no text, so `edit()` refuses one; delete it and send another.
-- `showActivity()` sends no content, but it does show in the chat, so it is an action like any
-  other. It only makes sense when it shows at once: enable its rule ("Show the bot typing") for
-  the chat. Without the rule each call waits for approval, and one approved more than 15 seconds
-  after it was asked for is skipped instead of sent.
+- `showActivity()` is the one call that reaches the chat without approval: it carries no content,
+  lasts about five seconds, and would mean nothing if it waited. It works only in a chat linked to
+  the account, like everything else, and is not recorded as an observation because it returns
+  nothing.
 
 ## Hooks
 

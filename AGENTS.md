@@ -70,8 +70,8 @@ Identity that is already deployed:
 
 - Resource `urlPattern`s are permanent. Changing one breaks every existing binding.
 - Auto-approval tags are stored in users' rules: `send-message`, `send-media`, `update-message`,
-  `react-message`, `send-poll` (sending a poll and closing one), `send-location`,
-  `show-activity`, and the per-group form `<family>:chat:<chat id>`. Never rename a tag, and never
+  `react-message`, `send-poll` (sending a poll and closing one), `send-location`, and the
+  per-group form `<family>:chat:<chat id>`. Never rename a tag, and never
   let an existing tag start covering something new. A new kind of action gets a new tag.
 - Durable Object migrations in `cloudflare.config.ts` are append-only. Never edit or reorder a
   deployed tag. `TelegramBotHub` is addressed as `getByName("bot")`; that name is identity too.
@@ -112,7 +112,8 @@ Who sees what:
 
 Actions:
 
-- Everything except reading goes through `submitAction` and is applied only on approval.
+- Everything except reading goes through `submitAction` and is applied only on approval, with
+  the single exception of `showActivity` (see "Storage and hooks").
   `delete` has no rule family (`familyOf()` returns `undefined`): it is always approved by a
   person. Do not make it auto-approvable.
 - Pictures and files keep their own rule because the approver sees a filename, type, size and
@@ -158,8 +159,9 @@ When changing protocol code:
   so `#updatePoll` keeps the one the bot chose.
 - A `poll_answer` update is delivered to hooks through the same `polls` table, under the update's
   own id, so Telegram's redelivery queues nothing twice while a vote changed back is delivered.
-- `showActivity` is an action (it shows in the chat) with a freshness limit: `applyAction` skips
-  one older than `ACTIVITY_FRESH_MS`. Keep it out of pending reads; it is not a message.
+- `showActivity` ("typing…") is sent at once, without `submitAction`: the deployment owner
+  decided it needs no approval, since it carries no content and is worthless late. It is the only
+  such call. Do not use it as precedent for anything that carries content or outlasts seconds.
 - A registration with `addressedOnly` gets a message only when `isAddressedToBot` says so. The
   filter applies to delivery alone: the message is stored either way, and presses, reactions and
   poll answers are never filtered. It comes from the hook controller's props, fixed at bind time.
